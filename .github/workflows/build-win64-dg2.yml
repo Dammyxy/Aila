@@ -163,7 +163,6 @@ jobs:
 
           Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
 
-          # Verify required oneAPI 2026.2 paths expected by perf/oneapi-stacks.json & build.ps1
           $oneApiRoot = 'C:\Program Files (x86)\Intel\oneAPI'
           $requiredPaths = @(
             "$oneApiRoot\compiler\2026.2\bin\icx-cl.exe",
@@ -246,17 +245,105 @@ jobs:
           & pwsh @argsList
           if ($LASTEXITCODE -ne 0) { throw "tools/server/build.ps1 failed with exit code $LASTEXITCODE" }
 
-      - name: Package Win64 Release Bundle
+      - name: Package Win64 Release Bundle (GPU-less CI compatible)
         working-directory: ${{ github.workspace }}\Aila
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          pwsh -NoProfile -File tools/package-release.ps1 `
-            -WorkerBuildDir build-refactor `
-            -ServerBuildDir build-refactor-server `
-            -DependencyRoot build-refactor-server-deps `
-            -OneApiStack oneapi-2026.2 `
-            -SkipBuild
+          . (Join-Path $PWD 'perf\PerfCommon.ps1')
+
+          $repoRoot = Get-AilaRepoRoot
+          $version = ([IO.File]::ReadAllText((Join-Path $repoRoot 'VERSION.txt'))).Trim()
+          $workerBuildPath = Join-Path $repoRoot 'build-refactor'
+          $serverBuildPath = Join-Path $repoRoot 'build-refactor-server'
+          $outputPath = Join-Path $workerBuildPath 'Release\dist'
+
+          $stackConfig = Get-AilaOneApiStackConfig -RepoRoot $repoRoot -Path 'perf\oneapi-stacks.json'
+          $stack = Get-AilaOneApiStack -Config $stackConfig -Name 'oneapi-2026.2'
+          $stackEnv = Get-AilaOneApiStackEnvironment -Stack $stack
+          Set-AilaProcessEnvironment -Environment $stackEnv
+
+          Write-Host ':: Staging CMake release target ::'
+          & cmake --build $workerBuildPath --config Release --target release
+          if ($LASTEXITCODE -ne 0) { throw "cmake --build --target release failed with exit code $LASTEXITCODE." }
+
+          $stagedBinDir = Join-Path $workerBuildPath 'Release\bin'
+          $stagedRuntimeDir = Join-Path $stagedBinDir 'aila_runtime'
+          $serverExe = Join-Path $serverBuildPath 'AilaServer.exe'
+          if (-not (Test-Path -LiteralPath $serverExe -PathType Leaf)) { throw "Missing AilaServer.exe at $serverExe" }
+          Copy-Item -LiteralPath $serverExe -Destination (Join-Path $stagedBinDir 'AilaServer.exe') -Force
+
+          # Verify split-layout isolation invariants
+          $forbiddenRootDllPatterns = @('*sycl*.dll', '*dnnl*.dll', '*onednn*.dll', '*ze_loader*.dll', '*ur_*.dll', '*tbb*.dll', '*intelocl*.dll', '*common_clang*.dll')
+          $rootDllViolations = @()
+          foreach ($pattern in $forbiddenRootDllPatterns) {
+            $rootDllViolations += Get-ChildItem -LiteralPath $stagedBinDir -Filter $pattern -File -ErrorAction SilentlyContinue
+          }
+          if ($rootDllViolations.Count -gt 0) {
+            $names = ($rootDllViolations | Select-Object -ExpandProperty Name) -join ', '
+            throw "Host root directory contains forbidden GPU/oneAPI DLLs: $names"
+          }
+
+          foreach ($required in @(
+            (Join-Path $stagedBinDir 'AilaServer.exe'),
+            (Join-Path $stagedBinDir 'AilaShared.dll'),
+            (Join-Path $stagedBinDir 'AilaInference.dll'),
+            (Join-Path $stagedRuntimeDir 'Aila.exe'),
+            (Join-Path $stagedRuntimeDir 'AilaWorker.exe'),
+            (Join-Path $stagedRuntimeDir 'sycl9.dll'),
+            (Join-Path $stagedRuntimeDir 'tbb12.dll'),
+            (Join-Path $stagedRuntimeDir 'umf.dll'),
+            (Join-Path $stagedRuntimeDir 'ur_adapter_level_zero.dll')
+          )) {
+            if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+              throw "Missing required staged release file: $required"
+            }
+          }
+
+          Write-Host ':: Staged runtime files ::'
+          Get-ChildItem -LiteralPath $stagedBinDir -File | Select-Object Name, @{N='MB';E={[math]::Round($_.Length/1MB,2)}} | Format-Table -AutoSize
+          Get-ChildItem -LiteralPath $stagedRuntimeDir -File | Select-Object Name, @{N='MB';E={[math]::Round($_.Length/1MB,2)}} | Format-Table -AutoSize
+
+          # Smoke check pure-MSVC AilaServer; skip Aila.exe when Intel GPU driver (ze_loader.dll) is absent on CI runner
+          Write-Host ':: Smoke checking AilaServer.exe --help ::'
+          $null = & (Join-Path $stagedBinDir 'AilaServer.exe') --help
+          if ($LASTEXITCODE -ne 0) { throw "Staged AilaServer.exe --help failed with exit code $LASTEXITCODE." }
+
+          if (Test-Path -LiteralPath 'C:\Windows\System32\ze_loader.dll') {
+            $cliVersion = & (Join-Path $stagedRuntimeDir 'Aila.exe') --version
+            if ($LASTEXITCODE -ne 0) { throw "Staged Aila.exe --version failed with exit code $LASTEXITCODE." }
+            Write-Host ("   CLI: {0}" -f ($cliVersion -join ' '))
+          } else {
+            Write-Host ':: Skipping Aila.exe --version on GPU-less CI runner (ze_loader.dll is provided by local Intel Arc driver) ::'
+          }
+
+          if (Test-Path -LiteralPath $outputPath) { Remove-Item -LiteralPath $outputPath -Recurse -Force }
+          New-Item -ItemType Directory -Path $outputPath -Force | Out-Null
+
+          $packageFolderName = "Aila-v$version-win64"
+          $packageRoot = Join-Path $outputPath $packageFolderName
+          New-Item -ItemType Directory -Path $packageRoot -Force | Out-Null
+          Copy-Item -Path (Join-Path $stagedBinDir '*') -Destination $packageRoot -Recurse -Force
+
+          $zipPath = Join-Path $outputPath "$packageFolderName.zip"
+          Write-Host (":: Creating {0} ::" -f $zipPath)
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $packageRoot,
+            $zipPath,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $true
+          )
+
+          $checksumLines = @()
+          Get-ChildItem -LiteralPath $outputPath -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $checksumLines += "$hash  $($_.Name)"
+          }
+          Set-Content -LiteralPath (Join-Path $outputPath 'SHA256SUMS.txt') -Value $checksumLines -Encoding UTF8
+
+          Write-Host ':: Release package ready ::'
+          Get-ChildItem -LiteralPath $outputPath -File | Sort-Object Name | Format-Table Name, @{N='MB';E={[math]::Round($_.Length/1MB,2)}} -AutoSize
 
       - name: Upload Release Zip Artifact
         uses: actions/upload-artifact@v4
