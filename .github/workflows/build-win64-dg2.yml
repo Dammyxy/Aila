@@ -1,94 +1,13 @@
-name: Build Aila Win64 (DG2 AOT)
-
-on:
-  workflow_dispatch:
-    inputs:
-      jobs:
-        description: 'Ninja compile parallelism (3-4 recommended for 16GB RAM)'
-        required: false
-        default: '4'
-      parallel_link_jobs:
-        description: 'SYCL/ocloc parallel link jobs (1 recommended to avoid OOM)'
-        required: false
-        default: '1'
-      aurex_ref:
-        description: 'Blackwood416/Aurex branch or commit'
-        required: false
-        default: 'main'
-
-jobs:
-  build-win64-dg2:
-    runs-on: windows-2022
-    timeout-minutes: 180
-
-    env:
-      ONEAPI_URL: 'https://registrationcenter-download.intel.com/akdlm/IRC_NAS/728c4418-1b40-47a9-ad51-31530fb27c94/intel-oneapi-toolkit-2026.2.0.661_offline.exe'
-      LEVEL_ZERO_URL: 'https://github.com/oneapi-src/level-zero/releases/download/v1.36.0/level-zero-win-sdk-1.36.0.zip'
-      LEVEL_ZERO_ROOT: 'C:\Program Files\LevelZeroSDK\1.36.0'
-
-    steps:
-      - name: Free up runner disk space
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Continue'
-          $removeDirs = @(
-            'C:\Program Files (x86)\Android',
-            'C:\Android',
-            'C:\Strawberry',
-            'C:\ghc',
-            'C:\msys64',
-            'C:\SeleniumWebDrivers',
-            'C:\hostedtoolcache\windows\CodeQL'
-          )
-          foreach ($d in $removeDirs) {
-            if (Test-Path $d) {
-              Write-Host "Removing $d ..."
-              Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue
-            }
-          }
-          Get-PSDrive C, D -ErrorAction SilentlyContinue | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB,2)}} | Format-Table -AutoSize
-
-      - name: Checkout Aila
-        uses: actions/checkout@v4
-        with:
-          path: Aila
-          fetch-depth: 0
-
-      - name: Checkout sibling Aurex
-        uses: actions/checkout@v4
-        with:
-          repository: Blackwood416/Aurex
-          ref: ${{ github.event.inputs.aurex_ref || 'main' }}
-          path: Aurex
-
-      - name: Install Level Zero SDK 1.36.0
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $zipPath = 'D:\level-zero-win-sdk-1.36.0.zip'
-          curl.exe -fL --retry 3 -o $zipPath "$env:LEVEL_ZERO_URL"
-          New-Item -ItemType Directory -Force -Path "$env:LEVEL_ZERO_ROOT" | Out-Null
-          Expand-Archive -LiteralPath $zipPath -DestinationPath "$env:LEVEL_ZERO_ROOT" -Force
-          Remove-Item -LiteralPath $zipPath -Force
-          # Flatten if archive extracted a single nested folder
-          $sub = Get-ChildItem -LiteralPath "$env:LEVEL_ZERO_ROOT"
-          if ($sub.Count -eq 1 -and $sub[0].PSIsContainer -and -not (Test-Path (Join-Path $env:LEVEL_ZERO_ROOT 'include'))) {
-            Get-ChildItem -LiteralPath $sub[0].FullName | Move-Item -Destination "$env:LEVEL_ZERO_ROOT" -Force
-            Remove-Item -LiteralPath $sub[0].FullName -Recurse -Force
-          }
-          if (-not (Test-Path (Join-Path $env:LEVEL_ZERO_ROOT 'include\level_zero\ze_api.h'))) {
-            Get-ChildItem -LiteralPath "$env:LEVEL_ZERO_ROOT" -Recurse | Select-Object -First 30 FullName
-            throw 'Level Zero SDK layout unexpected: ze_api.h not found'
-          }
-          Write-Host "Level Zero SDK ready at $env:LEVEL_ZERO_ROOT"
-
       - name: Download and silently install Intel oneAPI 2026.2 (minimal components)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $installer = 'D:\oneapi-2026.2-offline.exe'
           $extractDir = 'D:\oneapi-ext'
-          Write-Host 'Downloading Intel oneAPI 2026.2 offline installer (~2.29 GB)...'
+          $logDir = 'D:\oneapi-logs'
+          New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+
+          Write-Host 'Downloading Intel oneAPI 2026.2 offline installer (~2.23 GB)...'
           curl.exe -fL --retry 3 -o $installer "$env:ONEAPI_URL"
 
           Write-Host 'Extracting installer to D:\oneapi-ext...'
@@ -102,37 +21,62 @@ jobs:
           }
           if (-not $bootstrapper) { throw 'bootstrapper.exe not found after extraction' }
 
-          Write-Host 'Querying available oneAPI components...'
-          $compList = & $bootstrapper --list-components
-          $compList | ForEach-Object { Write-Host $_ }
-
-          $ids = @()
-          foreach ($line in $compList) {
-            if ($line -match '^\s*(intel\.oneapi\.win\.[A-Za-z0-9._-]+)\s+') {
-              $id = $Matches[1]
-              if ($id -match '(dpcpp-compiler|cpp-compiler|cpp-dpcpp-common|dnnl|tbb\.devel|umf|ocloc|opencl|tcm)' -and
-                  $id -notmatch '(debugger|ide|vs20|eclipse|ia32|32bit|mkl|ipp|mpi|vtune|advisor|ifort|fortran|dal|inspector|ccl|dev-utilities)') {
-                $ids += $id
+          # Read selectable top-level component IDs directly from extracted package manifests
+          $visibleIds = @()
+          $pkgDir = Join-Path $extractDir 'packages'
+          if (Test-Path -LiteralPath $pkgDir) {
+            Get-ChildItem -LiteralPath $pkgDir -Directory | ForEach-Object {
+              $mf = Join-Path $_.FullName 'manifest.json'
+              if (Test-Path -LiteralPath $mf) {
+                try {
+                  $j = Get-Content -LiteralPath $mf -Raw | ConvertFrom-Json
+                  if ($j.id -and $j.visible -eq $true) {
+                    $visibleIds += [string]$j.id
+                  }
+                } catch {}
               }
             }
           }
-          $ids = $ids | Select-Object -Unique
-          if ($ids.Count -eq 0) { throw 'No matching oneAPI components found from --list-components' }
-          $compArg = $ids -join ':'
-          Write-Host "Selected components: $compArg"
+          $visibleIds = $visibleIds | Select-Object -Unique
+          Write-Host ("Found {0} visible components:" -f $visibleIds.Count)
+          $visibleIds | ForEach-Object { Write-Host "  $_" }
 
-          Write-Host 'Installing selected Intel oneAPI 2026.2 components...'
-          $installArgs = @(
-            '-s', '-a',
+          $selectedIds = $visibleIds | Where-Object {
+            $_ -match '(dpcpp|cpp-compiler|dnnl|tbb\.devel|umf|ocloc|opencl|tcm)' -and
+            $_ -notmatch '(debugger|ide|vs20|eclipse|ia32|32bit|mkl|ipp|mpi|vtune|advisor|ifort|fortran|dal|inspector|ccl|dev-utilities)'
+          } | Select-Object -Unique
+
+          $baseArgs = @(
             '--silent',
+            '--action', 'install',
             '--eula', 'accept',
-            '--components', $compArg,
+            '--log-dir', $logDir,
             '-p=NEED_VS2019_INTEGRATION=0',
             '-p=NEED_VS2022_INTEGRATION=0',
             '-p=NEED_VS2026_INTEGRATION=0'
           )
-          $ip = Start-Process -FilePath $bootstrapper -ArgumentList $installArgs -Wait -PassThru
-          if ($ip.ExitCode -ne 0) { throw "oneAPI install failed with exit code $($ip.ExitCode)" }
+
+          $installedOk = $false
+          if ($selectedIds.Count -gt 0) {
+            $compArg = $selectedIds -join ':'
+            Write-Host "Installing selected components ($($selectedIds.Count)): $compArg"
+            $ip = Start-Process -FilePath $bootstrapper -ArgumentList ($baseArgs + @('--components', $compArg)) -Wait -PassThru
+            Write-Host "Selected-components install exit code: $($ip.ExitCode)"
+            if ($ip.ExitCode -eq 0) { $installedOk = $true }
+          }
+
+          if (-not $installedOk) {
+            Write-Host 'Falling back to default components installation...'
+            $ip2 = Start-Process -FilePath $bootstrapper -ArgumentList ($baseArgs + @('--components', 'default')) -Wait -PassThru
+            if ($ip2.ExitCode -ne 0) {
+              Get-ChildItem -LiteralPath $logDir -Filter '*.log' -Recurse -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending | Select-Object -First 2 | ForEach-Object {
+                  Write-Host "=== Tail of $($_.FullName) ==="
+                  Get-Content -LiteralPath $_.FullName -Tail 40
+                }
+              throw "oneAPI install failed with exit code $($ip2.ExitCode)"
+            }
+          }
 
           Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
 
@@ -154,86 +98,3 @@ jobs:
           if (-not $ocloc) { throw "ocloc.exe not found under $oneApiRoot (required for DG2 AOT)" }
           Write-Host "Verified oneAPI 2026.2 + ocloc at: $($ocloc.FullName)"
           Get-PSDrive C, D -ErrorAction SilentlyContinue | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB,2)}} | Format-Table -AutoSize
-
-      - name: Ensure VS vcpkg path for AilaServer dependencies
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
-          $vsRoot = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1).Trim()
-          if (-not $vsRoot) { throw 'Visual Studio C++ installation not found' }
-          $vsVcpkgDir = Join-Path $vsRoot 'VC\vcpkg'
-          $vsVcpkgExe = Join-Path $vsVcpkgDir 'vcpkg.exe'
-          if (-not (Test-Path -LiteralPath $vsVcpkgExe)) {
-            if (Test-Path -LiteralPath 'C:\vcpkg\vcpkg.exe') {
-              Write-Host "Linking C:\vcpkg -> $vsVcpkgDir"
-              if (Test-Path -LiteralPath $vsVcpkgDir) { Remove-Item -LiteralPath $vsVcpkgDir -Recurse -Force }
-              New-Item -ItemType Junction -Path $vsVcpkgDir -Target 'C:\vcpkg' | Out-Null
-            } else {
-              throw "vcpkg.exe not found at $vsVcpkgExe or C:\vcpkg\vcpkg.exe"
-            }
-          }
-          Write-Host "Verified VS vcpkg: $vsVcpkgExe"
-
-      - name: Cache AilaServer dependencies (Drogon / Trantor / JsonCpp / zlib)
-        id: server-deps-cache
-        uses: actions/cache@v4
-        with:
-          path: Aila/build-refactor-server-deps
-          key: aila-server-deps-win2022-${{ hashFiles('Aila/tools/server/dependencies.ps1', 'Aila/tools/server/*.patch', 'Aila/tools/http-probe/*.patch') }}
-
-      - name: Build Aila Worker / CLI / Shared DLLs (Release, DG2 AOT)
-        working-directory: ${{ github.workspace }}\Aila
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $jobs = [int]('${{ github.event.inputs.jobs }}' ? '${{ github.event.inputs.jobs }}' : '4')
-          $linkJobs = [int]('${{ github.event.inputs.parallel_link_jobs }}' ? '${{ github.event.inputs.parallel_link_jobs }}' : '1')
-          pwsh -NoProfile -File build.ps1 `
-            -BuildDir build-refactor `
-            -Profile Release `
-            -Config Release `
-            -OneApiStack oneapi-2026.2 `
-            -Jobs $jobs `
-            -ParallelLinkJobs $linkJobs `
-            -AurexDir "${{ github.workspace }}\Aurex"
-
-      - name: Build AilaServer (MSVC C++17)
-        working-directory: ${{ github.workspace }}\Aila
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $argsList = @(
-            '-NoProfile', '-File', 'tools/server/build.ps1',
-            '-WorkerBuildDir', 'build-refactor',
-            '-BuildRoot', 'build-refactor-server',
-            '-DependencyRoot', 'build-refactor-server-deps',
-            '-Parallelism', '4'
-          )
-          if (Test-Path -LiteralPath 'build-refactor-server-deps\deps-lock.json') {
-            Write-Host 'Reusing cached server dependencies (-SkipDependencies)'
-            $argsList += '-SkipDependencies'
-          }
-          & pwsh @argsList
-          if ($LASTEXITCODE -ne 0) { throw "tools/server/build.ps1 failed with exit code $LASTEXITCODE" }
-
-      - name: Package Win64 Release Bundle
-        working-directory: ${{ github.workspace }}\Aila
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          pwsh -NoProfile -File tools/package-release.ps1 `
-            -WorkerBuildDir build-refactor `
-            -ServerBuildDir build-refactor-server `
-            -DependencyRoot build-refactor-server-deps `
-            -OneApiStack oneapi-2026.2 `
-            -SkipBuild
-
-      - name: Upload Release Zip Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: Aila-win64-dg2-${{ github.sha }}
-          path: |
-            Aila/build-refactor/Release/dist/Aila-v*-win64.zip
-            Aila/build-refactor/Release/dist/SHA256SUMS.txt
-          retention-days: 14
