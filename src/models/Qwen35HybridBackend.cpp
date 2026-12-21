@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
@@ -388,7 +389,11 @@ void Qwen35HybridBackend::ForwardLmHead(
             input.data(), rows, hidden_size_, aurex::DType::BF16);
         const auto y_v = aurex::TensorView::make_2d(
             output.data(), rows, cfg_.vocab_size, aurex::DType::BF16);
-        if (rows <= 4) {
+#ifdef AUREX_HAS_Q8_VERIFY_GEMV
+        if (dflash2_capture_.linear_inputs_dev && rows > 1 &&
+            aurex::try_q8_verify_gemv(ctx.aurex(), w_v, s_v, x_v, y_v)) return;
+#endif
+        if (rows <= 4 || (q8_paired_rows_ && (rows == 7 || rows == 8))) {
             aurex::gemv_w8a16_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, 64);
         } else if (rows <= 16) {
             for (int off = 0; off < rows; off += 4) {
@@ -1146,8 +1151,28 @@ bool Qwen35HybridBackend::load(Context& ctx,
     max_qkv_dim_ = std::max(full_q_proj_dim_, linear_qkv_dim_);
     max_attn_dim_ = std::max(full_q_dim_, linear_kv_dim_);
 
+    Tensor upload_staging;
+    constexpr size_t slot_bytes = 8u << 20;
+#ifdef _WIN32
+    const bool stage_uploads = stage_cfg_.is_pipeline() &&
+        aila::env::read_flag("AILA_Q35_PP_PINNED_LOAD", true);
+#else
+    constexpr bool stage_uploads = false;
+#endif
+    if (stage_uploads) upload_staging = Tensor::allocate_host(ctx, {2, slot_bytes}, aila::DType::u8);
     auto ensure_weight = [&](const std::string& name) -> Tensor& {
         if (!weights.has(name) && weights.has_host(name)) {
+            if (stage_uploads) {
+                const auto host = weights.host_view(name);
+                if (host.bytes && host.bytes < (1u << 20)) {
+                    Tensor device = Tensor::allocate(ctx, host.shape, to_aila_dtype(host.dtype));
+                    if (device.size_bytes() != host.bytes) throw std::runtime_error("Qwen3.5 upload size mismatch: " + name);
+                    std::memcpy(upload_staging.data(), host.ptr, host.bytes);
+                    ctx.memcpy_h2d(device.data(), upload_staging.data(), host.bytes);
+                    weights.put(name, std::move(device));
+                    return weights.get(name);
+                }
+            }
             return weights.upload(name, ctx);
         }
         return weights.get(name);
@@ -1163,6 +1188,19 @@ bool Qwen35HybridBackend::load(Context& ctx,
         return &weights.get(name);
     };
     auto plus_one_norm_weight = [&](const std::string& name) -> Tensor* {
+        if (stage_uploads && !weights.has(name) && weights.has_host(name)) {
+            const auto host = weights.host_view(name);
+            if (host.dtype == DT_BF16 && host.bytes <= upload_staging.size_bytes()) {
+                Tensor dst = Tensor::allocate(ctx, host.shape, aila::DType::bf16);
+                if (dst.size_bytes() != host.bytes) throw std::runtime_error("Qwen3.5 norm size mismatch: " + name);
+                const auto* values = reinterpret_cast<const bf16*>(host.ptr);
+                auto* out = upload_staging.data_as<bf16>();
+                for (size_t i = 0; i < host.bytes / sizeof(bf16); ++i) out[i] = bf16(float(values[i]) + 1.0f);
+                ctx.memcpy_h2d(dst.data(), out, host.bytes);
+                weights.put(name, std::move(dst));
+                return &weights.get(name);
+            }
+        }
         Tensor& src = ensure_weight(name);
         if (src.dtype() != aila::DType::bf16) {
             return &src;
@@ -1220,6 +1258,55 @@ bool Qwen35HybridBackend::load(Context& ctx,
         erase_bnb_aux_only(name);
         // NOTE: quant_map is NOT erased — fused linears still reference it.
     };
+    // On Windows the driver would otherwise have to pin a new, potentially
+    // non-resident mmap range for each projection. Reuse two bounded USM
+    // slots, overlapping the CPU read with the previous H2D transfer.
+    auto upload_tensor = [&](const std::string& name) {
+        const auto start = std::chrono::steady_clock::now();
+        if (stage_uploads) {
+            const auto host = weights.host_view(name);
+            if (host.bytes >= (1u << 20)) {
+                Tensor device = Tensor::allocate(ctx, host.shape, to_aila_dtype(host.dtype));
+                if (device.size_bytes() != host.bytes) {
+                    throw std::runtime_error("Qwen3.5 upload size mismatch: " + name);
+                }
+                const auto allocated = std::chrono::steady_clock::now();
+                std::chrono::steady_clock::duration read_time{};
+                std::array<sycl::event, 2> pending;
+                size_t slot = 0;
+                try {
+                    for (size_t off = 0; off < host.bytes; off += slot_bytes, slot ^= 1) {
+                        const size_t len = std::min(slot_bytes, host.bytes - off);
+                        auto* tmp = upload_staging.data_as<uint8_t>() + slot * slot_bytes;
+                        if (off >= 2 * slot_bytes) pending[slot].wait_and_throw();
+                        const auto read_begin = std::chrono::steady_clock::now();
+                        std::memcpy(tmp, host.ptr + off, len);
+                        read_time += std::chrono::steady_clock::now() - read_begin;
+                        pending[slot] = ctx.memcpy_h2d_async(device.data_as<uint8_t>() + off, tmp, len);
+                    }
+                    pending[slot ^ 1].wait_and_throw(); // in-order queue, both slots reusable
+                } catch (...) {
+                    for (auto& ev : pending) ev.wait();
+                    throw;
+                }
+                const auto done = std::chrono::steady_clock::now();
+                if (done - start > std::chrono::seconds(1)) {
+                    using Ms = std::chrono::duration<double, std::milli>;
+                    AILA_LOG_INFO("[Qwen3.5 load] slow %s alloc=%.1fms read=%.1fms upload_wait=%.1fms",
+                                  name.c_str(), Ms(allocated - start).count(), Ms(read_time).count(),
+                                  Ms(done - allocated - read_time).count());
+                }
+                weights.put(name, std::move(device));
+                return;
+            }
+        }
+        ensure_weight(name);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        if (elapsed > std::chrono::seconds(1)) {
+            AILA_LOG_INFO("[Qwen3.5 load] slow direct upload %s: %.1fms", name.c_str(),
+                          std::chrono::duration<double, std::milli>(elapsed).count());
+        }
+    };
     auto upload_bnb_weight = [&](const std::string& name) {
         const std::string suffixes[] = {
             "",
@@ -1232,14 +1319,40 @@ bool Qwen35HybridBackend::load(Context& ctx,
         for (const auto& suffix : suffixes) {
             const std::string full = name + suffix;
             if (!weights.has(full) && weights.has_host(full)) {
-                weights.upload(full, ctx);
+                upload_tensor(full);
             }
         }
     };
     auto init_nf4_proj = [&](const std::string& name, Projection& proj) -> bool {
+        std::string local_error;
+        if (stage_uploads && !weights.has(name) && weights.has_host(name)) {
+            const auto begin = std::chrono::steady_clock::now();
+            Bnb4BitHostWeightRef host;
+            if (!LoadBnb4BitHostRef(weights, name, host, &local_error)) {
+                if (error_message) *error_message = local_error;
+                return false;
+            }
+            if (static_cast<size_t>(host.absmax.numel()) <= upload_staging.size_bytes() / sizeof(float)) {
+                const auto indexed = std::chrono::steady_clock::now();
+                upload_tensor(name);
+                const auto uploaded = std::chrono::steady_clock::now();
+                Tensor& codebook = ensure_weight(name + ".quant_map");
+                const auto mapped = std::chrono::steady_clock::now();
+                // upload_tensor waits for both slots before returning. Reuse them
+                // for the final FP32 scales instead of bouncing metadata via VRAM.
+                proj.InitNf4FromHost(ctx, host, weights.get(name), codebook, upload_staging);
+                const auto end = std::chrono::steady_clock::now();
+                if (end - begin > std::chrono::seconds(1)) {
+                    using Ms = std::chrono::duration<double, std::milli>;
+                    AILA_LOG_INFO("[Qwen3.5 load] slow NF4 %s index=%.1fms packed=%.1fms codebook=%.1fms scales=%.1fms",
+                                  name.c_str(), Ms(indexed - begin).count(), Ms(uploaded - indexed).count(),
+                                  Ms(mapped - uploaded).count(), Ms(end - mapped).count());
+                }
+                return true;
+            }
+        }
         upload_bnb_weight(name);
         Bnb4BitWeightRef ref;
-        std::string local_error;
         if (!LoadBnb4BitWeightRef(ctx, weights, name, ref, &local_error)) {
             if (error_message) *error_message = local_error;
             return false;
@@ -1323,6 +1436,92 @@ bool Qwen35HybridBackend::load(Context& ctx,
         return true;
     };
 
+    // Build the independent contexts and copy the read-only host index before
+    // either loader changes its own device tensor table. The future is declared
+    // last so even an early return joins it before the peer storage is released.
+    std::vector<Context::GpuDeviceInfo> gpus;
+    std::vector<PeerStage> loading_peers;
+    std::string peer_error;
+    std::future<bool> peer_load;
+    const bool dual_device = pp_device_indices.size() == 2 && pp_device_indices[0] != pp_device_indices[1];
+    const bool parallel_load = dual_device && aila::env::read_flag("AILA_Q35_PP_PARALLEL_LOAD", true);
+    if (stage_cfg_.stage_id == 0 && pp_device_indices.size() >= 2) {
+        gpus = Context::enumerate_gpu_devices(/*discrete_only=*/false);
+        if (gpus.empty()) {
+            if (error_message) *error_message = "Qwen3.5 PP: no Level Zero GPU devices found";
+            return false;
+        }
+        std::vector<sycl::device> stage_devs;
+        stage_devs.reserve(pp_device_indices.size());
+        for (int dev_idx : pp_device_indices) {
+            if (dev_idx < 0 || dev_idx >= static_cast<int>(gpus.size())) {
+                if (error_message) {
+                    *error_message = "Qwen3.5 PP: requested device index " + std::to_string(dev_idx) +
+                                     " out of range (detected " + std::to_string(gpus.size()) + " GPU(s))";
+                }
+                return false;
+            }
+            stage_devs.push_back(gpus[static_cast<size_t>(dev_idx)].device);
+        }
+
+        const sycl::context stage0_sycl_ctx = ctx.queue().get_context();
+        const auto stage0_ctx_devs = stage0_sycl_ctx.get_devices();
+        std::vector<sycl::device> peer_devs(stage_devs.begin() + 1, stage_devs.end());
+        auto peer_sycl_ctxs = Context::build_stage_sycl_contexts(peer_devs);
+
+        loading_peers.reserve(pp_device_indices.size() - 1);
+        int cursor = pp_layer_splits[0];
+        for (size_t s = 1; s < pp_device_indices.size(); ++s) {
+            PeerStage peer;
+            peer.device_index = pp_device_indices[s];
+            const sycl::device& target_dev = stage_devs[s];
+#ifdef _WIN32
+            constexpr bool kDefaultSharedCtx = false;
+#else
+            constexpr bool kDefaultSharedCtx = true;
+#endif
+            const bool allow_shared_ctx = aila::env::read_flag("AILA_PP_SHARED_CTX", kDefaultSharedCtx);
+            const bool in_stage0_ctx = allow_shared_ctx &&
+                std::find(stage0_ctx_devs.begin(), stage0_ctx_devs.end(), target_dev) != stage0_ctx_devs.end();
+            const sycl::context& target_sycl_ctx =
+                in_stage0_ctx ? stage0_sycl_ctx : peer_sycl_ctxs[s - 1];
+            peer.ctx = std::make_unique<Context>(target_sycl_ctx, target_dev);
+            peer.weights.borrow_host_index_from(weights, peer.ctx.get());
+            peer.backend = std::make_unique<Qwen35HybridBackend>();
+            peer.worker = std::make_unique<StageWorker>();
+
+            if (has_explicit_policy_) {
+                peer.backend->policy_ = policy_;
+                peer.backend->has_explicit_policy_ = true;
+            }
+            int share_div = 0;
+            for (size_t k = 0; k < pp_device_indices.size(); ++k) {
+                if (pp_device_indices[k] == pp_device_indices[s]) ++share_div;
+            }
+            PipelineStageConfig pcfg{};
+            pcfg.stage_id = static_cast<int>(s);
+            pcfg.stage_count = static_cast<int>(pp_device_indices.size());
+            pcfg.layer_begin = cursor;
+            pcfg.layer_end = cursor + pp_layer_splits[s];
+            pcfg.vram_share_divisor = std::max(1, share_div);
+            cursor += pp_layer_splits[s];
+            peer.backend->SetPipelineStageConfig(pcfg);
+
+            AILA_LOG_INFO("[Qwen3.5 PP] Loading follower Stage %d/%d: layers=[%d,%d) dev=%d (%s) vram_divisor=%d",
+                          pcfg.stage_id, pcfg.stage_count, pcfg.layer_begin, pcfg.layer_end,
+                          peer.device_index, gpus[static_cast<size_t>(peer.device_index)].name.c_str(),
+                          pcfg.vram_share_divisor);
+            loading_peers.push_back(std::move(peer));
+        }
+        peer_load = std::async(parallel_load ? std::launch::async : std::launch::deferred, [&] {
+            for (auto& peer : loading_peers) {
+                if (!peer.backend->load(*peer.ctx, peer.weights, spec, max_seq_len, &peer_error)) return false;
+            }
+            return true;
+        });
+    }
+    const auto layers_begin = std::chrono::steady_clock::now();
+
     const std::string embed_name = "model.language_model.embed_tokens.weight";
     const bool large_hybrid_model = (hidden_size_ >= 4096 || cfg_.num_hidden_layers >= 48);
     if (stage_cfg_.is_first_stage()) {
@@ -1357,6 +1556,7 @@ bool Qwen35HybridBackend::load(Context& ctx,
     const bool compact_nf4_absmax = is_nf4_ && large_hybrid_model && !q35_prefill_xmx;
     size_t compact_absmax_saved_bytes = 0;
     const bool bf16_prepare_gemv = !decode_ffn_custom_enabled_;
+    const bool profile_load = aila::env::read_flag("AILA_PP_PROFILE", false);
 
     for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
         auto& layer = layers_[i];
@@ -1370,6 +1570,7 @@ bool Qwen35HybridBackend::load(Context& ctx,
         if (i < stage_l_begin || i >= stage_l_end) {
             continue;
         }
+        const auto layer_start = std::chrono::steady_clock::now();
         std::string prefix = "model.language_model.layers." + std::to_string(i) + ".";
         std::vector<std::string> weights_to_erase;
         std::vector<std::string> bnb_aux_to_erase;
@@ -1377,6 +1578,8 @@ bool Qwen35HybridBackend::load(Context& ctx,
         // Qwen3.5 RMSNorm uses (1 + weight) instead of direct weight multiply.
         layer.input_ln_weight = plus_one_norm_weight(prefix + "input_layernorm.weight");
         layer.post_attn_ln_weight = plus_one_norm_weight(prefix + "post_attention_layernorm.weight");
+        const auto norms_done = std::chrono::steady_clock::now();
+        auto attention_done = norms_done, projections_done = norms_done, fusion_done = norms_done;
 
         if (is_nf4_) {
             if (is_linear) {
@@ -1437,6 +1640,7 @@ bool Qwen35HybridBackend::load(Context& ctx,
                 layer.k_norm_weight = plus_one_norm_weight(prefix + "self_attn.k_norm.weight");
             }
 
+            attention_done = std::chrono::steady_clock::now();
             Projection gate_proj;
             Projection up_proj;
             if (!init_nf4_proj(prefix + "mlp.gate_proj.weight", gate_proj) ||
@@ -1444,11 +1648,13 @@ bool Qwen35HybridBackend::load(Context& ctx,
                 !init_nf4_proj(prefix + "mlp.down_proj.weight", layer.down_proj)) {
                 return false;
             }
+            projections_done = std::chrono::steady_clock::now();
             std::string fused_gate_up_error;
             if (!layer.gate_up_proj.InitNf4FusedRows(ctx, gate_proj, up_proj, &fused_gate_up_error)) {
                 if (error_message) *error_message = fused_gate_up_error;
                 return false;
             }
+            fusion_done = std::chrono::steady_clock::now();
             auto configure_nf4_prefill = [&](Projection& p) {
                 p.SetAllowAsyncDequant(true);
                 p.SetDirectPrefillIo(true);
@@ -1590,8 +1796,11 @@ bool Qwen35HybridBackend::load(Context& ctx,
             }
         }
 
+        const auto configure_done = std::chrono::steady_clock::now();
+        auto sync_done = configure_done;
         if (!weights_to_erase.empty() || !bnb_aux_to_erase.empty()) {
             ctx.synchronize();
+            sync_done = std::chrono::steady_clock::now();
             for (const auto& name : weights_to_erase) {
                 if (is_nf4_) erase_bnb_weight(name);
                 else erase_language_weight(name);
@@ -1600,12 +1809,27 @@ bool Qwen35HybridBackend::load(Context& ctx,
                 erase_bnb_aux_only(name);
             }
         }
+        const double layer_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - layer_start).count();
+        if (profile_load || layer_ms > 1000.0) {
+            AILA_LOG_INFO("[Qwen3.5 load] stage=%d layer=%d elapsed=%.1fms", stage_cfg_.stage_id, i, layer_ms);
+            if (is_nf4_) {
+                using Ms = std::chrono::duration<double, std::milli>;
+                AILA_LOG_INFO("[Qwen3.5 NF4] stage=%d layer=%d norm=%.1f attention=%.1f mlp=%.1f fusion=%.1f compact=%.1f sync=%.1f release=%.1f ms",
+                              stage_cfg_.stage_id, i, Ms(norms_done - layer_start).count(),
+                              Ms(attention_done - norms_done).count(), Ms(projections_done - attention_done).count(),
+                              Ms(fusion_done - projections_done).count(), Ms(configure_done - fusion_done).count(),
+                              Ms(sync_done - configure_done).count(), layer_ms - Ms(sync_done - layer_start).count());
+            }
+        }
     }
 
     if (compact_absmax_saved_bytes > 0) {
         AILA_LOG_INFO("[Qwen3.5] Compacted NF4 absmax scales to BF16 (%.1f MB VRAM saved)",
                       static_cast<double>(compact_absmax_saved_bytes) / (1024.0 * 1024.0));
     }
+
+    const auto layers_done = std::chrono::steady_clock::now();
 
     if (stage_cfg_.is_last_stage()) {
     final_norm_weight_ = plus_one_norm_weight("model.language_model.norm.weight");
@@ -1666,11 +1890,15 @@ bool Qwen35HybridBackend::load(Context& ctx,
                 weights.erase("lm_head.weight");
             }
             lm_head_q8_enabled_ = true;
+#ifdef AUREX_HAS_PAIRED_Q8_GEMV
+            q8_paired_rows_ = (hidden_size_ & 255) == 0 && cfg_.vocab_size >= 512 &&
+                              aila::env::read_flag("AILA_Q35_Q8_PAIRED_ROWS", true);
+#endif
             lm_head_loaded = true;
             const double raw_mb = static_cast<double>(size_t(cfg_.vocab_size) * size_t(hidden_size_) * sizeof(bf16)) / (1024.0 * 1024.0);
             const double q8_mb = static_cast<double>(lm_head_q8_weight_.size_bytes() + lm_head_q8_scale_.size_bytes()) / (1024.0 * 1024.0);
-            AILA_LOG_INFO("[Qwen3.5] lm_head loaded (standalone Q8 block64: %.1f MB vs %.1f MB BF16)",
-                          q8_mb, raw_mb);
+            AILA_LOG_INFO("[Qwen3.5] lm_head loaded (standalone Q8 block64: %.1f MB vs %.1f MB BF16, paired_rows=%d)",
+                          q8_mb, raw_mb, q8_paired_rows_ ? 1 : 0);
         } else {
             // Keep raw [vocab, hidden] row-major layout directly (preprocessed=false) so Linear uses
             // Aurex gemv_bf16 / gemm_bf16_nt without allocating a duplicate 2.4 GB transpose copy.
@@ -1754,6 +1982,7 @@ bool Qwen35HybridBackend::load(Context& ctx,
     }
 
     ctx.synchronize();
+    const auto weights_done = std::chrono::steady_clock::now();
 
     runtime_seq_capacity_ = 0;
     prefill_scores_capacity_ = 0;
@@ -1938,81 +2167,22 @@ bool Qwen35HybridBackend::load(Context& ctx,
     lm_head_.set_enable_bf16_gemv(policy_.bf16_gemv);
     sessionOwner_ = std::make_shared<const SessionOwner>();
 
-    // If this is the pipeline head, initialize follower stages (1..S-1) and InterGpuTransport.
-    if (stage_cfg_.stage_id == 0 && pp_device_indices.size() >= 2) {
-        auto gpus = Context::enumerate_gpu_devices(/*discrete_only=*/false);
-        if (gpus.empty()) {
-            if (error_message) *error_message = "Qwen3.5 PP: no Level Zero GPU devices found";
+    const auto stage_done = std::chrono::steady_clock::now();
+    if (stage_cfg_.is_pipeline()) {
+        const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        AILA_LOG_INFO("[Qwen3.5 PP] Load stage=%d layers=%.1fms head=%.1fms runtime=%.1fms",
+                      stage_cfg_.stage_id, ms(layers_begin, layers_done), ms(layers_done, weights_done),
+                      ms(weights_done, stage_done));
+    }
+    if (peer_load.valid()) {
+        if (!peer_load.get()) {
+            if (error_message) *error_message = std::move(peer_error);
+            stage_cfg_ = PipelineStageConfig{};
             return false;
         }
-        std::vector<sycl::device> stage_devs;
-        stage_devs.reserve(pp_device_indices.size());
-        for (int dev_idx : pp_device_indices) {
-            if (dev_idx < 0 || dev_idx >= static_cast<int>(gpus.size())) {
-                if (error_message) {
-                    *error_message = "Qwen3.5 PP: requested device index " + std::to_string(dev_idx) +
-                                     " out of range (detected " + std::to_string(gpus.size()) + " GPU(s))";
-                }
-                return false;
-            }
-            stage_devs.push_back(gpus[static_cast<size_t>(dev_idx)].device);
-        }
-
-        const sycl::context stage0_sycl_ctx = ctx.queue().get_context();
-        const auto stage0_ctx_devs = stage0_sycl_ctx.get_devices();
-        std::vector<sycl::device> peer_devs(stage_devs.begin() + 1, stage_devs.end());
-        auto peer_sycl_ctxs = Context::build_stage_sycl_contexts(peer_devs);
-
-        pp_peers_.clear();
-        pp_peers_.reserve(pp_device_indices.size() - 1);
-        int cursor = pp_layer_splits[0];
-        for (size_t s = 1; s < pp_device_indices.size(); ++s) {
-            PeerStage peer;
-            peer.device_index = pp_device_indices[s];
-            const sycl::device& target_dev = stage_devs[s];
-#ifdef _WIN32
-            constexpr bool kDefaultSharedCtx = false;
-#else
-            constexpr bool kDefaultSharedCtx = true;
-#endif
-            const bool allow_shared_ctx = aila::env::read_flag("AILA_PP_SHARED_CTX", kDefaultSharedCtx);
-            const bool in_stage0_ctx = allow_shared_ctx &&
-                std::find(stage0_ctx_devs.begin(), stage0_ctx_devs.end(), target_dev) != stage0_ctx_devs.end();
-            const sycl::context& target_sycl_ctx =
-                in_stage0_ctx ? stage0_sycl_ctx : peer_sycl_ctxs[s - 1];
-            peer.ctx = std::make_unique<Context>(target_sycl_ctx, target_dev);
-            peer.weights.borrow_host_index_from(weights, peer.ctx.get());
-            peer.backend = std::make_unique<Qwen35HybridBackend>();
-            peer.worker = std::make_unique<StageWorker>();
-
-            if (has_explicit_policy_) {
-                peer.backend->policy_ = policy_;
-                peer.backend->has_explicit_policy_ = true;
-            }
-            int share_div = 0;
-            for (size_t k = 0; k < pp_device_indices.size(); ++k) {
-                if (pp_device_indices[k] == pp_device_indices[s]) ++share_div;
-            }
-            PipelineStageConfig pcfg{};
-            pcfg.stage_id = static_cast<int>(s);
-            pcfg.stage_count = static_cast<int>(pp_device_indices.size());
-            pcfg.layer_begin = cursor;
-            pcfg.layer_end = cursor + pp_layer_splits[s];
-            pcfg.vram_share_divisor = std::max(1, share_div);
-            cursor += pp_layer_splits[s];
-            peer.backend->SetPipelineStageConfig(pcfg);
-
-            AILA_LOG_INFO("[Qwen3.5 PP] Loading follower Stage %d/%d: layers=[%d,%d) dev=%d (%s) vram_divisor=%d",
-                          pcfg.stage_id, pcfg.stage_count, pcfg.layer_begin, pcfg.layer_end,
-                          peer.device_index, gpus[static_cast<size_t>(peer.device_index)].name.c_str(),
-                          pcfg.vram_share_divisor);
-            if (!peer.backend->load(*peer.ctx, peer.weights, spec, max_seq_len, error_message)) {
-                pp_peers_.clear();
-                stage_cfg_ = PipelineStageConfig{};
-                return false;
-            }
-            pp_peers_.push_back(std::move(peer));
-        }
+        pp_peers_ = std::move(loading_peers);
+        AILA_LOG_INFO("[Qwen3.5 PP] Stages loaded: parallel=%d wall=%.1fms", parallel_load ? 1 : 0,
+                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - layers_begin).count());
         if (!pp_peers_.empty() && embed_host_.valid()) {
             // Share Stage 0's locked host embedding table read-only with the tail stage
             // so tail-mounted DFlash2 drafter reuses it at zero extra RAM/VRAM.
@@ -2874,7 +3044,7 @@ void Qwen35HybridBackend::run_linear_delta_decode_rows_gpu(
 
 void Qwen35HybridBackend::run_linear_delta_prefill_gpu_batched(
     Context& ctx, Layer& layer, LayerCache& cache,
-    Tensor& fused_all, Tensor& out_dst, int seq_len) {
+    Tensor& fused_all, Tensor& out_dst, int seq_len, bool decode_order) {
     DeltaNetGeometry geom = DeltaNetGeometry::create(
         linear_q_heads_, linear_kv_heads_, linear_head_dim_, cfg_.linear_value_head_dim,
         linear_conv_kernel_dim_, cfg_.rms_norm_eps, GateActivation::Silu);
@@ -2904,7 +3074,7 @@ void Qwen35HybridBackend::run_linear_delta_prefill_gpu_batched(
     }
 
     ops::run_linear_delta_prefill_gpu_batched(
-        ctx, geom, weights, state, fused_ptr, out_ptr, seq_len);
+        ctx, geom, weights, state, fused_ptr, out_ptr, seq_len, decode_order);
 
     cache.linear_conv_head = state.conv_head;
     cache.device_state_dirty = state.device_state_dirty;
@@ -3225,6 +3395,22 @@ struct Qwen35HybridBackend::ProjectionPolicy {
                 return;
             }
         }
+#ifdef AUREX_HAS_NF4_VERIFY_CONTRACTION
+        if constexpr (Slot == SlotKind::FfnDown) {
+            if (count > 1 && model.dflash2_capture_.linear_inputs_dev) {
+                auto* bnb = layer.down_proj.AsNf4();
+                if (bnb && bnb->has_bf16_absmax() && bnb->is_standard_nf4_qmap() &&
+                    bnb->blocksize() == 64 && !bnb->has_lora()) {
+                    const int k = bnb->in_features(), n = bnb->out_features();
+                    if (aurex::try_nf4_verify_contraction(ctx.aurex(),
+                        aurex::TensorView::make_2d(const_cast<void*>(bnb->packed_weight_tensor()->data()), n, k/2, aurex::DType::U8),
+                        aurex::TensorView::make_2d(const_cast<void*>(bnb->active_absmax_data()), n, k/64, aurex::DType::BF16),
+                        aurex::TensorView::make_2d(input.data(), count, k, aurex::DType::BF16),
+                        aurex::TensorView::make_2d(output.data(), count, n, aurex::DType::BF16))) return;
+                }
+            }
+        }
+#endif
         aila::models::ProjectionFor<Slot>(layer).Forward(ctx, scratch, input, output, count);
     }
 
@@ -3288,6 +3474,17 @@ struct Qwen35HybridBackend::ProjectionPolicy {
     }
 
     bool TryFusedGateUpPrefill(Context& ctx, Layer& layer, Buffers& buf, int seq_len) const {
+        // Match TryFusedGateUp's standard NF4 rounding point: gate and up
+        // must round to BF16 before SiLU even when the verifier has <=4 rows.
+        const auto* nf4 = layer.gate_up_proj.AsNf4();
+        if (model.dflash2_capture_.linear_inputs_dev && nf4 && nf4->is_standard_nf4_qmap() &&
+            nf4->blocksize() == 64 && model.ff_dim_ >= 4096 && (nf4->in_features() & 511) == 0) {
+            layer.gate_up_proj.Forward(ctx, scratch, buf.normed, buf.gate_up, seq_len);
+            aurex::fused_gate_up_swiglu_bf16(ctx.aurex(),
+                aurex::TensorView::make_2d(buf.gate_up.data(), seq_len, 2 * model.ff_dim_, aurex::DType::BF16),
+                aurex::TensorView::make_2d(buf.gate.data(), seq_len, model.ff_dim_, aurex::DType::BF16));
+            return true;
+        }
         return layer.gate_up_proj.TryForwardSwiGLU(ctx, buf.normed, buf.gate, model.ff_dim_, seq_len);
     }
 };
@@ -3899,6 +4096,15 @@ Tensor& Qwen35HybridBackend::ForwardFollowerStage(
     return ForwardImpl(ctx, session, nullptr, count, lastTokenOnly, options, /*run_pp_relay=*/false);
 }
 
+int Qwen35HybridBackend::DefaultPrefillChunk() const {
+    const int single = hidden_size_ >= 4096 ? 256 : 512;
+    if (!is_pipeline_head()) return single;
+    // Keep both stages busy across several micro-batches, without increasing
+    // layer scratch or overriding an explicitly disabled pipeline.
+    const int micro = aila::env::read_int_raw("AILA_PP_PREFILL_MICRO_CHUNK", -1);
+    return micro < 0 ? 2048 : (micro == 0 ? single : 512);
+}
+
 Tensor& Qwen35HybridBackend::ForwardPrefillPipelined(
     Context& ctx, Session& session,
     const int* tokenIdsDevice, int count,
@@ -4090,6 +4296,13 @@ Tensor& Qwen35HybridBackend::ForwardPrefillPipelined(
 Tensor& Qwen35HybridBackend::forward(Context& ctx, const int* token_ids_device, int seq_len) {
     ForwardOptions opts;
     return ForwardImpl(ctx, DefaultSession(ctx), token_ids_device, seq_len, false, opts);
+}
+
+Tensor& Qwen35HybridBackend::forward(Context& ctx, const int* token_ids_device, int seq_len,
+                                    const ForwardOptions& options) {
+    // Generation consumes one next-token distribution; the three-argument
+    // legacy ABI intentionally exposes multiple rows on short continuations.
+    return Forward(ctx, DefaultSession(ctx), token_ids_device, seq_len, options);
 }
 
 Tensor& Qwen35HybridBackend::Forward(

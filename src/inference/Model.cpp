@@ -403,9 +403,16 @@ public:
     int Capacity() const override { return model->options.maxSequenceLength; }
     int VocabSize() const override { return model->vocabSize; }
     size_t CacheBytes() const override {
-        return cache->CacheBytes() + (model->mtp ? Qwen4ExpMtpRuntime::SessionBytes(model->mtp->Capacity()) : 0) + (dflash2State ? dflash2State->device_bytes : 0);
+        // Admission and the device ledger are per head context. Peer KV is
+        // already charged to its own context, including a tail-resident draft.
+        const size_t draftBytes = dflash2State && !model->dflash2->DraftOnTailStage()
+            ? dflash2State->device_bytes : 0;
+        return cache->CacheBytes() + (model->mtp ? Qwen4ExpMtpRuntime::SessionBytes(model->mtp->Capacity()) : 0) + draftBytes;
     }
     bool SupportsDecodeWindow() const noexcept override { return (model->dflash2 != nullptr) || (model->mtp != nullptr); }
+    bool SupportsPenalizedWindow() const noexcept override {
+        return std::is_same_v<Backend, Qwen35HybridBackend> && model->dflash2 != nullptr;
+    }
     int MaxDecodeWindowWidth() const noexcept override {
         if (model->dflash2) return model->dflash2->Config().block_size;
         if (model->mtp) return 4;
@@ -421,10 +428,8 @@ public:
                 return std::nullopt;
             } else {
                 const bool hasSample = (sampling != nullptr && sampling->config.do_sample);
-                const bool canSample = hasSample &&
-                    !sampling->config.has_penalties() &&
-                    !sampling->forceHost &&
-                    ops::can_use_device_sampling(VocabSize(), sampling->config);
+                const bool canSample = hasSample && !sampling->forceHost &&
+                    ops::can_use_dflash2_sampling(VocabSize(), sampling->config, SupportsPenalizedWindow());
                 if (hasSample && !canSample) return std::nullopt;
                 aila::DFlash2DraftSamplingParams dfSample{};
                 const aila::DFlash2DraftSamplingParams* dfSamplePtr = nullptr;
@@ -436,6 +441,10 @@ public:
                     dfSample.banned_tokens = (sampling->bannedTokenIds && !sampling->bannedTokenIds->empty())
                         ? sampling->bannedTokenIds : nullptr;
                     dfSample.rng = canSample ? &sampling->rng : nullptr;
+                    if (canSample && sampling->config.has_penalties()) {
+                        dfSample.penalty_config = &sampling->config;
+                        dfSample.generated_ids = &sampling->generatedIds;
+                    }
                     if (dfSample.do_sample || dfSample.banned_tokens) {
                         dfSamplePtr = &dfSample;
                     }
@@ -469,6 +478,10 @@ public:
                 const int effWidth = std::min(maxWidth > 0 ? maxWidth : blockSize,
                                               std::min(blockSize, cap - curLen));
                 if (effWidth < 2) return std::nullopt;
+                if constexpr (std::is_same_v<Backend, Qwen35HybridBackend>) {
+                    // This verifier always forwards a full block before rollback.
+                    if (cap - curLen < blockSize) return std::nullopt;
+                }
                 try {
                     const auto isStop = [&](int32_t tok) {
                         return selector ? !selector(static_cast<int>(tok)) : false;
@@ -482,6 +495,11 @@ public:
                         step = model->dflash2->StepQwen35(
                             device.context, ModelBackend(), *cache, *dflash2State,
                             pending, effWidth, isStop, dfSamplePtr);
+                        static const bool report = aila::env::read_flag("AILA_Q35_WINDOW_STATS", false);
+                        if (report) {
+                            AILA_LOG_INFO("[Q35 window] pos=%d emitted=%d accepted=%d %s", curLen, step.commit_len,
+                                          step.accept_len, model->dflash2->Stats().FormatSummary().c_str());
+                        }
                     }
                     if (step.emitted_tokens.empty()) return std::nullopt;
                     const int m = static_cast<int>(step.emitted_tokens.size());
@@ -1278,7 +1296,7 @@ private:
                 if (dflash2Captured) {
                     if (dflash2StartPos == 0) dflash2State->Reset();
                     model->dflash2->CommitAuxCapture(context, *dflash2State, dflash2StartPos,
-                                                     static_cast<int>(tokenIds.size()));
+                                                     static_cast<int>(tokenIds.size()), tokenIds.data());
                     dflash2Valid = true;
                     if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend> ||
                                   std::is_same_v<Backend, Qwen35HybridBackend>) {
@@ -2385,7 +2403,14 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
     }
     const bool hybrid = family == ModelFamily::Qwen35Hybrid;
     const bool qwen4exp = family == ModelFamily::Qwen4Exp;
-    const std::string dflash2Dir = aila::env::read_string("AILA_DFLASH2_MODEL", "");
+    std::string dflash2Dir = aila::env::read_string("AILA_DFLASH2_MODEL", "");
+    if (hybrid) {
+        const auto mtpFile = aila::env::read_string("AILA_Q35_MTP_MODEL", "");
+        if (!mtpFile.empty()) {
+            if (!dflash2Dir.empty()) throw Error(ErrorCode::InvalidArgument, "Choose either Q35 MTP or DFlash2, not both");
+            dflash2Dir = mtpFile;
+        }
+    }
     bool enableDFlash2 = !dflash2Dir.empty() && (qwen4exp || hybrid);
     const bool requestedMtp = aila::env::read_flag("AILA_Q4E_SERVER_MTP", false) ||
                               aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false);
@@ -2670,18 +2695,20 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
                 : std::max(options.maxSequenceLength, dfCfg.block_size);
             const size_t dfSessionBytes = static_cast<size_t>(dfCfg.num_hidden_layers) * 2u *
                 static_cast<size_t>(dfKvCap) * static_cast<size_t>(dfCfg.num_key_value_heads) *
-                static_cast<size_t>(dfCfg.head_dim) * sizeof(sycl::ext::oneapi::bfloat16);
-            const bool draftOnTailStage =
-                (hybrid && static_cast<const Qwen35HybridBackend&>(*loaded->backend).is_pipeline_head()) ||
-                (qwen4exp && static_cast<const Qwen4ExpBnb4Backend&>(*loaded->backend).is_pipeline_head());
-            if (!draftOnTailStage) {
+                static_cast<size_t>(dfCfg.head_dim) * sizeof(sycl::ext::oneapi::bfloat16) +
+                (dfRt->IsQ35Mtp() ? dfCfg.hidden_size * sizeof(sycl::ext::oneapi::bfloat16) : 0);
+            if (!dfRt->DraftOnTailStage()) {
                 loaded->sessionReservationBytes = aila::memory::checked_memory_sum(
                     loaded->sessionReservationBytes, dfSessionBytes);
             }
-            AILA_LOG_INFO("[DFlash2] Server drafter ready from %s (quant=%s, codebooks_on_host=%d, block_size=%d, session_kv=%.1fMB)",
-                          dflash2Dir.c_str(), aila::DFlash2QuantModeName(dfOpts.quant_mode),
-                          dfOpts.codebooks_on_host ? 1 : 0, dfCfg.block_size,
-                          static_cast<double>(dfSessionBytes) / (1024.0 * 1024.0));
+            if (dfRt->IsQ35Mtp()) {
+                AILA_LOG_INFO("[Q35 MTP] Server drafter ready from %s (BF16, drafts=%d, session_kv=%.1fMB)",
+                              dflash2Dir.c_str(), dfCfg.num_proposals(), dfSessionBytes / 1048576.0);
+            } else {
+                AILA_LOG_INFO("[DFlash2] Server drafter ready from %s (quant=%s, codebooks_on_host=%d, block_size=%d, session_kv=%.1fMB)",
+                              dflash2Dir.c_str(), aila::DFlash2QuantModeName(dfOpts.quant_mode),
+                              dfOpts.codebooks_on_host ? 1 : 0, dfCfg.block_size, dfSessionBytes / 1048576.0);
+            }
             loaded->dflash2 = std::move(dfRt);
         }
         if (qwen4exp && loaded->weights) {

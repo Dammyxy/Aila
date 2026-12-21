@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DFlash2Config.hpp"
+#include "Q35DraftPolicy.hpp"
 #include "../core/Context.hpp"
 #include "../core/Tensor.hpp"
 #include "../ops/Ops.hpp"
@@ -47,6 +48,7 @@ struct DFlash2LoadOptions {
     DFlash2QuantMode quant_mode = DFlash2QuantMode::BF16;
     // Use compact BF16 absmax scales instead of F32 scales for NF4 weights.
     bool nf4_bf16_scales = true;
+    bool calibrate_greedy = false; // Qwen3.5 noncausal draft only; never used for sampling.
 };
 
 struct DFlash2DraftSamplingParams {
@@ -56,6 +58,10 @@ struct DFlash2DraftSamplingParams {
     float top_p = 1.0f;
     const std::vector<int>* banned_tokens = nullptr;
     std::mt19937* rng = nullptr;
+    // Only the verifier uses these borrowed fields. The proposal distribution
+    // must stay exactly the one returned by the draft selector.
+    const GenerationConfig* penalty_config = nullptr;
+    const std::vector<int>* generated_ids = nullptr;
 };
 
 struct DFlash2DraftDist {
@@ -101,7 +107,13 @@ public:
         int suspended_start_pos = 0;
         int suspended_count = 0;
 
-        void Reset() noexcept { prefix_len = 0; }
+        Q35DraftPolicy policy;
+        Tensor mtp_hidden;
+        void Reset() noexcept {
+            prefix_len = 0;
+            policy.reset();
+            if (mtp_hidden.valid()) snapshots.clear();
+        }
     };
 
     DFlash2DraftModel();
@@ -244,6 +256,7 @@ private:
     DFlash2Config cfg_{};
     bool loaded_ = false;
     bool codebooks_on_host_ = false;
+    bool calibrate_greedy_ = false;
     DFlash2QuantMode quant_mode_ = DFlash2QuantMode::BF16;
     size_t weight_device_bytes_ = 0;
     size_t weight_host_bytes_ = 0;

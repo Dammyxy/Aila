@@ -380,10 +380,12 @@ bool parse_cli_args(int argc, char** argv, CLIOptions& opts) {
         }
         if ((arg == "-t" || arg == "--temperature") && i + 1 < argc) {
             opts.temperature = static_cast<float>(std::atof(argv[++i]));
+            opts.explicit_sampling.temperature = true;
             continue;
         }
         if ((arg == "-k" || arg == "--top-k") && i + 1 < argc) {
             opts.top_k = std::atoi(argv[++i]);
+            opts.explicit_sampling.top_k = true;
             continue;
         }
         if ((arg == "-p" || arg == "--top-p") && i + 1 < argc) {
@@ -576,14 +578,17 @@ bool parse_cli_args(int argc, char** argv, CLIOptions& opts) {
         }
         if (arg == "--rep-penalty" && i + 1 < argc) {
             opts.repetition_penalty = static_cast<float>(std::atof(argv[++i]));
+            opts.explicit_sampling.repetition = true;
             continue;
         }
         if (arg == "--pres-penalty" && i + 1 < argc) {
             opts.presence_penalty = static_cast<float>(std::atof(argv[++i]));
+            opts.explicit_sampling.presence = true;
             continue;
         }
         if (arg == "--freq-penalty" && i + 1 < argc) {
             opts.frequency_penalty = static_cast<float>(std::atof(argv[++i]));
+            opts.explicit_sampling.frequency = true;
             continue;
         }
         if (arg == "--detect" && i + 1 < argc) {

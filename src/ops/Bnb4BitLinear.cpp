@@ -143,6 +143,13 @@ inline constexpr float kStandardNf4QuantMap[16] = {
     1.0f,
 };
 
+void expand_nested_scales(float* dst, int64_t count, const uint8_t* codes,
+                          const float* scales, const float* map, const Bnb4BitQuantState& state) {
+    for (int64_t i = 0; i < count; ++i) {
+        dst[i] = map[codes[i]] * scales[i / state.nested_blocksize] + state.nested_offset;
+    }
+}
+
 bool is_standard_nf4_quant_map(const float* qmap, size_t n) {
     if (!qmap || n != 16) return false;
     for (size_t i = 0; i < 16; ++i) {
@@ -503,6 +510,33 @@ void Bnb4BitLinearScratch::ensure(Context& ctx, int seq_len, int in_features,
     output_dim_capacity = new_output_dim_cap;
 }
 
+void Bnb4BitLinear::init_from_host(Context& ctx, const Bnb4BitHostWeightRef& host,
+                                   Tensor& packed, Tensor& codebook, Tensor& staging) {
+    const int64_t count = host.absmax.numel();
+    const size_t bytes = static_cast<size_t>(count) * sizeof(float);
+    if (bytes > staging.size_bytes() || (host.quant_state.nested &&
+        (host.absmax.dtype != DT_U8 || host.nested_quant_map.numel() < 256))) {
+        throw std::runtime_error("Invalid NF4 scale storage: " + host.name);
+    }
+    weight_ = {};
+    weight_.name = host.name;
+    weight_.packed_weight = &packed;
+    weight_.quant_map = &codebook;
+    weight_.quant_state = host.quant_state;
+    apply_policy(aila::ExecutionPolicy::Resolve());
+    in_features_ = static_cast<int>(host.logical_in_features());
+    out_features_ = static_cast<int>(host.logical_out_features());
+    is_standard_nf4_qmap_ = is_standard_nf4_quant_map(host.quant_map_ptr(), host.quant_map.numel());
+    if (host.quant_state.nested) {
+        expand_nested_scales(staging.data_as<float>(), count, host.absmax_codes_ptr(),
+                             host.nested_absmax_ptr(), host.nested_quant_map_ptr(), host.quant_state);
+    } else {
+        std::memcpy(staging.data(), host.absmax.ptr, bytes);
+    }
+    absmax_f32_ = Tensor::allocate(ctx, {count}, aila::DType::f32);
+    ctx.memcpy_h2d(absmax_f32_.data(), staging.data(), bytes);
+}
+
 bool Bnb4BitLinear::init(Context& ctx, const Bnb4BitWeightRef& weight, std::string* error_message) {
     if (!weight.valid()) {
         set_error(error_message, "Invalid bitsandbytes 4-bit weight reference");
@@ -531,14 +565,8 @@ bool Bnb4BitLinear::init(Context& ctx, const Bnb4BitWeightRef& weight, std::stri
         ctx.memcpy_d2h(nested_absmax.data(), weight.nested_absmax->data(), nested_absmax.size() * sizeof(float));
         ctx.memcpy_d2h(nested_quant_map.data(), weight.nested_quant_map->data(), nested_quant_map.size() * sizeof(float));
 
-        const int nested_blocksize = weight.quant_state.nested_blocksize;
-        for (int64_t i = 0; i < block_count; ++i) {
-            const int64_t nested_block = i / nested_blocksize;
-            const uint8_t qv = qabsmax[static_cast<size_t>(i)];
-            host_absmax[static_cast<size_t>(i)] =
-                nested_quant_map[static_cast<size_t>(qv)] * nested_absmax[static_cast<size_t>(nested_block)] +
-                weight.quant_state.nested_offset;
-        }
+        expand_nested_scales(host_absmax.data(), block_count, qabsmax.data(),
+                             nested_absmax.data(), nested_quant_map.data(), weight.quant_state);
     } else {
         ctx.memcpy_d2h(host_absmax.data(), weight.absmax->data(), host_absmax.size() * sizeof(float));
     }
@@ -1176,7 +1204,7 @@ void Bnb4BitLinear::forward(Context& ctx,
     const bool direct_io = direct_prefill_io_ && seq_len > 1 && lora_attachments_.empty() && disjoint;
 
     // Small-M prefill is memory-bandwidth bound: dispatching specialized
-    // multi-row NF4 GEMV (up to 4 rows per weight pass, zero BF16 dequant write)
+    // multi-row NF4 GEMV (up to eight rows per unpack, zero BF16 dequant write)
     // beats XMX GEMM for M <= 8; for M >= 9, fused ESIMD XMX NF4 GEMM takes over.
     constexpr int max_gemv_m = 8;
     if (seq_len >= 2 && seq_len <= max_gemv_m &&
@@ -1201,8 +1229,21 @@ void Bnb4BitLinear::forward(Context& ctx,
             has_bf16_absmax() ? aurex::DType::BF16 : aurex::DType::F32);
         const auto qmap_view = aurex::TensorView::make_1d(
             weight_.quant_map->data(), 16, aurex::DType::F32);
-        for (int r0 = 0; r0 < seq_len; r0 += 4) {
-            const int step = std::min(4, seq_len - r0);
+        int batch_rows = 4;
+#ifdef AUREX_HAS_NF4_GEMV_8_ROWS
+        // Aurex chooses between a single unpack and two paired four-row
+        // teams without changing the target's eight-token verification block.
+        if (seq_len == 8 && is_standard_nf4_qmap_ && in_features_ >= 4096 &&
+            (in_features_ & 255) == 0 && weight_.quant_state.blocksize == 64 &&
+            (reinterpret_cast<uintptr_t>(in_base) & 63u) == 0 &&
+            (reinterpret_cast<uintptr_t>(w_view.data) & 63u) == 0 &&
+            (reinterpret_cast<uintptr_t>(s_view.data) & 7u) == 0) {
+            static const bool reuse_eight = aila::env::read_flag("AILA_NF4_GEMV_8_ROWS", true);
+            if (reuse_eight) batch_rows = 8;
+        }
+#endif
+        for (int r0 = 0; r0 < seq_len; r0 += batch_rows) {
+            const int step = std::min(batch_rows, seq_len - r0);
             const bf16* x_slice = in_base + static_cast<size_t>(r0) * in_features_;
             bf16* y_slice = out_base + static_cast<size_t>(r0) * out_features_;
             const auto x_view = aurex::TensorView::make_2d(

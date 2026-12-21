@@ -387,6 +387,116 @@ void run_quant_ablation(Context& ctx,
 }
 
 
+void test_q35_draft_policy() {
+    aila::Q35DraftPolicy policy;
+    std::vector<int32_t> proposals;
+    const std::vector<int32_t> text{1,2,3,4,5,6,7,8,9,1,2,3,4,5};
+    policy.remember(0, text.data(), 9);
+    policy.remember(9, text.data()+9, 5);
+    check(policy.copy(6, 3, proposals) && proposals == std::vector<int32_t>({7,8,9}),
+          "copy uses the committed suffix and pending anchor");
+    check(!policy.copy(7, 3, proposals) && !policy.copy(6, 12, proposals),
+          "copy rejects a different anchor and incomplete continuation");
+    policy.remember(0, text.data(), 5);
+    check(!policy.copy(6, 3, proposals), "replacement prefix cannot copy stale session tokens");
+    for (int i=0; i<3; ++i) policy.window(160, 2, 8);
+    check(policy.use_plain(), "low yield requests a measured plain sample");
+    for (int i=0; i<3; ++i) policy.plain(50);
+    check(!policy.use_plain(), "finite plain samples return control to verifier");
+    policy.window(160, 2, 8);
+    check(policy.use_plain(), "unprofitable speculation backs off");
+    for (int i=0; i<8; ++i) policy.plain(50);
+    check(!policy.use_plain(), "backoff ends in a new trial");
+    policy.window(120, 8, 8);
+    check(!policy.use_plain(), "profitable trial resumes speculation");
+    policy.reset();
+    for (int i=0; i<3; ++i) policy.window(145, 2, 8);
+    for (int i=0; i<3; ++i) policy.plain(100);
+    policy.window(145, 2, 8);
+    check(!policy.use_plain(), "low yield alone cannot override faster measured draft speed");
+}
+
+void test_greedy_edge_calibration(Context& ctx) {
+    // All three positions have the same +2 predecessor score for token 2.
+    // The first two margins distinguish the ramp from global rescaling;
+    // the third must still use the full learned transition.
+    constexpr int slots = 3, k = 2, rank = 4, vocab = 3;
+    std::vector<bf16> proj(slots * rank, bf16(1.f));
+    std::vector<bf16> pred(vocab * rank, bf16(0.5f));
+    std::vector<bf16> succ(vocab * rank, bf16(0.f));
+    std::fill(succ.begin() + 2 * rank, succ.end(), bf16(1.f));
+    const std::vector<int32_t> ids{1, 2, 1, 2, 1, 2};
+    const std::vector<float> vals{1.25f, 0.f, 1.75f, 0.f, 1.75f, 0.f};
+    auto upload = [&](const auto& src, aila::DType type) {
+        auto t = Tensor::allocate(ctx, {static_cast<int64_t>(src.size())}, type);
+        ctx.memcpy_h2d(t.data(), src.data(), t.size_bytes());
+        return t;
+    };
+    auto ph = upload(proj, aila::DType::bf16);
+    auto pc = upload(pred, aila::DType::bf16);
+    auto sc = upload(succ, aila::DType::bf16);
+    auto ci = upload(ids, aila::DType::s32);
+    auto cv = upload(vals, aila::DType::f32);
+    auto out = Tensor::allocate(ctx, {slots}, aila::DType::s32);
+    std::vector<int32_t> host(slots), gpu(slots);
+    std::vector<float> margins(slots);
+    for (bool calibrate : {false, true}) {
+        ops::dflash2_selector_greedy_host(proj.data(), ids.data(), vals.data(), pred.data(), succ.data(),
+            slots, k, rank, vocab, 0, host.data(), margins.data(), nullptr, calibrate);
+        ops::dflash2_selector_greedy_device(ctx, ph.data_as<bf16>(), ci.data_as<int32_t>(), cv.data_as<float>(),
+            pc.data_as<bf16>(), sc.data_as<bf16>(), slots, k, rank, vocab, 0, out.data_as<int32_t>(), calibrate);
+        ctx.memcpy_d2h(gpu.data(), out.data(), out.size_bytes());
+        const std::vector<int32_t> expected = calibrate ? std::vector<int32_t>{1, 1, 2} : std::vector<int32_t>{2, 2, 2};
+        check(host == expected && gpu == expected, calibrate ? "calibrated greedy CPU/GPU choices" : "original greedy CPU/GPU choices");
+    }
+    check(margins == std::vector<float>({0.25f, 0.25f, 0.25f}), "calibrated post-selector margins");
+    const std::vector<int> banned{1};
+    ops::dflash2_selector_greedy_host(proj.data(), ids.data(), vals.data(), pred.data(), succ.data(),
+        slots, k, rank, vocab, 0, host.data(), nullptr, &banned, true);
+    check(host == std::vector<int32_t>({2, 2, 2}), "calibrated greedy still excludes banned tokens");
+}
+
+void test_penalized_verification(Context& ctx) {
+    // The previous token (0) is already in history. A second occurrence in
+    // the accepted prefix must change top-k membership, not just its weights.
+    const bf16 raw[] = {bf16(8.f), bf16(3.f), bf16(2.f), bf16(-1.f), bf16(20.f)};
+    Tensor logits = Tensor::allocate(ctx, {5}, aila::DType::bf16);
+    ctx.memcpy_h2d(logits.data(), raw, sizeof(raw));
+    GenerationConfig config;
+    config.temperature = 0.5f;
+    config.top_k = 3;
+    config.top_p = 1.f;
+    config.repetition_penalty = 2.f;
+    config.presence_penalty = 0.25f;
+    config.frequency_penalty = 1.f;
+    std::mt19937 rng(42);
+    int32_t ids[3]{};
+    float p[3]{};
+    const std::vector<int> banned{4};
+    auto row = [&](const std::vector<int>& accepted) {
+        return ops::sample_penalized_row(ctx, logits.data_as<bf16>(), 5, config, {0}, accepted,
+                                         rng, &banned, ids, p);
+    };
+    row({});
+    check(ids[0] == 1 && ids[1] == 0 && ids[2] == 2 &&
+          std::abs(p[1] / p[0] - std::exp(-0.5f)) < 1e-5f,
+          "anchor counted once, banned highest token excluded before top-k");
+    row({0});
+    check(ids[1] == 2 && ids[2] == 0 && std::abs(p[2] / p[0] - std::exp(-2.5f)) < 1e-5f,
+          "frequency accumulates across accepted prefix without repeating presence penalty");
+    config.top_p = 0.5f;
+    check(row({0, 0}) == 1 && p[0] == 1.f && p[1] == 0.f && p[2] == 0.f,
+          "truncated target probability cannot leak into residual sampling");
+    config.top_k = 2;
+    config.top_p = 1.f;
+    row({0});
+    check(ids[0] == 1 && ids[1] == 2, "penalty applied before top-k selection");
+    config.frequency_penalty = -8.f;
+    row({3});
+    check(ids[1] == 3 && std::abs(p[1] / p[0] - std::exp(-12.f)) < 1e-7f,
+          "negative logit repetition and negative frequency bonus");
+}
+
 void test_selector_sampling_and_margins() {
     std::cout << "=== Test: dflash2_selector_sample_host & post-selector margins ===\n";
     const int slots = 2;
@@ -573,6 +683,9 @@ int main(int argc, char** argv) {
         run_quant_ablation(ctx, "Qwen3.5-4B-DFlash2", q35_model, q35_golden);
     } else {
         test_validation_guards();
+        test_q35_draft_policy();
+        test_greedy_edge_calibration(ctx);
+        test_penalized_verification(ctx);
         test_selector_sampling_and_margins();
         test_indexer_tail_compaction_rollback_invariants();
         test_row_topk(ctx);

@@ -33,6 +33,7 @@ struct CLIOptions {
     bool show_help = false;        // -h, --help
     bool show_version = false;     // -v, --version
     bool explicit_stream = false;  // user explicitly set stream mode
+    GenerationConfig::SamplingOverrides explicit_sampling;
 
     // YOLO26 object detection
     std::string detect_path;        // --detect

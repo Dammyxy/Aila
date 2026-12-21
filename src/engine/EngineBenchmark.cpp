@@ -26,7 +26,12 @@ double InferenceEngine::benchmark_prefill(const std::vector<int>& token_ids) {
         ctx_->memcpy_h2d(device_ids, token_ids.data(), token_ids.size() * sizeof(int));
 
         auto t0 = std::chrono::high_resolution_clock::now();
-        Tensor& logits = backend_->forward(*ctx_, device_ids, static_cast<int>(token_ids.size()));
+        ForwardOptions prompt_options;
+        prompt_options.host_token_ids = token_ids.data();
+        const int count = static_cast<int>(token_ids.size());
+        Tensor& logits = model_spec_.family == ModelFamily::Qwen35Hybrid
+            ? backend_->forward(*ctx_, device_ids, count, prompt_options)
+            : backend_->forward(*ctx_, device_ids, count);
         ctx_->synchronize();
         auto t1 = std::chrono::high_resolution_clock::now();
 
@@ -83,6 +88,9 @@ double InferenceEngine::benchmark_decode(int num_tokens, const GenerationConfig*
                 if (step.emitted_tokens.empty()) break;
                 anchor = step.next_anchor;
             }
+            // The final async context append owns draft KV on the PP tail.
+            // Include it in the timing and finish it before state teardown.
+            dflash2_->SyncPendingL0();
             ctx_->synchronize();
             auto t1 = std::chrono::high_resolution_clock::now();
             benchmark_seed_token_ = anchor;

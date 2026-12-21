@@ -1123,6 +1123,8 @@ int run_esimd_nf4_compact_bf16_test() {
         {"std_256B_k1",   256,   512, false},
         {"std_256B_k2",   256,  4096, false},
         {"std_256B_k4",   128, 10240, false},
+        {"std_wide_down", 130, 17408, false},  // paired rows, partial final workgroup
+        {"std_odd_split", 130,  4352, false},  // odd number of K tiles
         {"custom_256B_k2", 128, 4096, true},
     };
 
@@ -1238,6 +1240,49 @@ int run_esimd_nf4_compact_bf16_test() {
                 (void)max_diff;
             }
 
+#ifdef AUREX_HAS_NF4_VERIFY_CONTRACTION
+            if (compacted && !c.custom_qmap && c.K >= 10240) {
+                std::vector<bf16> reference(8 * c.N), got(8 * c.N);
+                for (int r = 0; r < 8; ++r) {
+                    auto x = Tensor::view(ctx, x_dev.data_as<bf16>() + r * c.K, {1, c.K});
+                    auto y = Tensor::view(ctx, y_dev.data_as<bf16>() + r * c.N, {1, c.N});
+                    lin.forward(ctx, scratch, x, y, 1);
+                }
+                ctx.memcpy_d2h(reference.data(), y_dev.data(), reference.size() * sizeof(bf16));
+                for (int rows : {2, 3, 4, 8}) {
+                    const auto bytes = static_cast<size_t>(rows) * c.N * sizeof(bf16);
+                    ctx.queue().memset(y_dev.data(), 0xff, bytes);
+                    if (!aurex::try_nf4_verify_contraction(ctx.aurex(),
+                        aurex::TensorView::make_2d(packed_dev.data(), c.N, c.K/2, aurex::DType::U8),
+                        aurex::TensorView::make_2d(const_cast<void*>(lin.active_absmax_data()), c.N, c.K/64, aurex::DType::BF16),
+                        aurex::TensorView::make_2d(x_dev.data(), rows, c.K, aurex::DType::BF16),
+                        aurex::TensorView::make_2d(y_dev.data(), rows, c.N, aurex::DType::BF16))) return 1;
+                    ctx.memcpy_d2h(got.data(), y_dev.data(), bytes);
+                    if (std::memcmp(reference.data(), got.data(), bytes)) {
+                        std::cerr << "FAIL NF4 verifier vs ordinary row " << c.tag << " rows=" << rows << "\n";
+                        return 1;
+                    }
+                }
+            }
+#endif
+            // Speculative verification must preserve the original two-pass
+            // BF16 values for all eight rows, including the second half.
+            if (c.K >= 4096) {
+                std::vector<bf16> reference(8 * c.N), actual(8 * c.N);
+                for (int row : {0, 4}) {
+                    Tensor x = Tensor::view(ctx, x_dev.data_as<bf16>() + row * c.K, {4, c.K});
+                    Tensor y = Tensor::view(ctx, y_dev.data_as<bf16>() + row * c.N, {4, c.N});
+                    lin.forward(ctx, scratch, x, y, 4);
+                }
+                ctx.memcpy_d2h(reference.data(), y_dev.data(), reference.size() * sizeof(bf16));
+                ctx.queue().memset(y_dev.data(), 0xff, reference.size() * sizeof(bf16));
+                lin.forward(ctx, scratch, x_dev, y_dev, 8);
+                ctx.memcpy_d2h(actual.data(), y_dev.data(), actual.size() * sizeof(bf16));
+                if (std::memcmp(reference.data(), actual.data(), actual.size() * sizeof(bf16)) != 0) {
+                    std::cerr << "FAIL eight-row NF4 parity " << c.tag << " compact=" << compacted << "\n";
+                    return 1;
+                }
+            }
             // 2. Fused GateUp+SwiGLU for rows=1 and rows=4
             const int ff_dim = c.N / 2;
             for (int rows : {1, 4}) {

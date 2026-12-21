@@ -572,6 +572,12 @@ struct GenerationConfig {
     float presence_penalty   = 0.0f;   // > 0.0 penalizes any token that has appeared
     float frequency_penalty  = 0.0f;   // > 0.0 penalizes based on how often token appeared
 
+    // Keep an explicit neutral value distinct from an omitted CLI option.
+    struct SamplingOverrides {
+        bool temperature = false, top_k = false;
+        bool repetition = false, presence = false, frequency = false;
+    } explicit_sampling;
+
     bool has_penalties() const {
         return repetition_penalty != 1.0f || presence_penalty != 0.0f || frequency_penalty != 0.0f;
     }

@@ -31,6 +31,10 @@ public:
     // Initialize BNB NF4 quantized adapter.
     bool InitNf4(Context& ctx, const Bnb4BitWeightRef& weight,
                  std::string* error_message = nullptr);
+    void InitNf4FromHost(Context& ctx, const Bnb4BitHostWeightRef& host,
+                         Tensor& packed, Tensor& codebook, Tensor& staging) {
+        impl_.emplace<Bnb4BitLinear>().init_from_host(ctx, host, packed, codebook, staging);
+    }
 
     // Horizontally fuse 2..4 NF4 projections sharing the same input dimension.
     bool InitNf4FusedRows(Context& ctx,

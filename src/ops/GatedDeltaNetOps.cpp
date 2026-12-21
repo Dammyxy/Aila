@@ -109,7 +109,7 @@ bool linear_delta_is_group_leader(int value_head, int q_heads, int kv_heads) {
     return (value_head % group_size) == 0;
 }
 
-template <GateActivation Act>
+template <GateActivation Act, bool Verify = false>
 void run_linear_delta_decode_gpu_impl(
     Context& ctx,
     const DeltaNetGeometry& geom,
@@ -119,7 +119,8 @@ void run_linear_delta_decode_gpu_impl(
     const bf16* z_ptr,
     const bf16* a_ptr,
     const bf16* b_ptr,
-    bf16* out_ptr, bool defer_grouped_history = false) {
+    bf16* out_ptr, bool defer_grouped_history = false, int rows = 1) {
+    const int stride = Verify ? geom.all_dim : geom.qkv_dim;
     const int qkv_dim = geom.qkv_dim;
     const int z_dim = geom.z_dim;
     const int q_dim = geom.q_dim;
@@ -196,6 +197,11 @@ void run_linear_delta_decode_gpu_impl(
                         item.barrier(sycl::access::fence_space::local_space);
                         local_conv_head = conv_head_local[0];
                     }
+                    // Keep one workgroup per value head, including verification.
+                    // Read this block's history directly from the projected rows;
+                    // shared convolution storage is committed once after all heads.
+                    auto update_row = [&](int t) {
+                    const size_t offset = static_cast<size_t>(t) * stride;
                     const int row0 = local_conv_head;
                     const int row1 = (local_conv_head + 1) % conv_rows;
                     const int row2 = (local_conv_head + 2) % conv_rows;
@@ -209,21 +215,25 @@ void run_linear_delta_decode_gpu_impl(
 
                     if (lid < head_dim) {
                         auto conv_channel = [&](int channel) {
-                            const size_t state0 = static_cast<size_t>(row0) * qkv_dim + channel;
-                            const size_t state1 = static_cast<size_t>(row1) * qkv_dim + channel;
-                            const size_t state2 = static_cast<size_t>(row2) * qkv_dim + channel;
+                            auto prior = [&](int back, int ring_row) {
+                                if constexpr (Verify) {
+                                    if (t >= back) return static_cast<float>(qkv_ptr[(t-back)*stride + channel]);
+                                    ring_row = (local_conv_head + t + conv_rows - back) % conv_rows;
+                                }
+                                return conv_state_ptr[static_cast<size_t>(ring_row)*qkv_dim + channel];
+                            };
                             const bf16* w = conv_w_ptr + static_cast<size_t>(channel) * kernel;
-                            float v = conv_state_ptr[state0] * static_cast<float>(w[0]) +
-                                      conv_state_ptr[state1] * static_cast<float>(w[1]) +
-                                      conv_state_ptr[state2] * static_cast<float>(w[2]) +
-                                      static_cast<float>(qkv_ptr[channel]) * static_cast<float>(w[3]);
+                            float v = prior(3, row0) * static_cast<float>(w[0]) +
+                                      prior(2, row1) * static_cast<float>(w[1]) +
+                                      prior(1, row2) * static_cast<float>(w[2]) +
+                                      static_cast<float>(qkv_ptr[offset + channel]) * static_cast<float>(w[3]);
                             return silu_dev(v);
                         };
 
                         q_local[lid] = conv_channel(q_base + lid);
                         k_local[lid] = conv_channel(k_base + lid);
                         v_reg = conv_channel(v_base + lid);
-                        z_reg = static_cast<float>(z_ptr[z_base + lid]);
+                        z_reg = static_cast<float>(z_ptr[offset + z_base + lid]);
                     }
                     item.barrier(sycl::access::fence_space::local_space);
 
@@ -250,8 +260,8 @@ void run_linear_delta_decode_gpu_impl(
                     item.barrier(sycl::access::fence_space::local_space);
 
                     if (lid == 0) {
-                        float beta = 1.0f / (1.0f + sycl::native::exp(-static_cast<float>(b_ptr[hv])));
-                        float alpha = static_cast<float>(a_ptr[hv]);
+                        float beta = 1.0f / (1.0f + sycl::native::exp(-static_cast<float>(b_ptr[offset + hv])));
+                        float alpha = static_cast<float>(a_ptr[offset + hv]);
                         float g_pre = softplus_dev(alpha + static_cast<float>(dt_bias_ptr[hv]))
                                     * (-sycl::native::exp(a_log_ptr[hv]));
                         head_params[0] = beta;
@@ -316,7 +326,16 @@ void run_linear_delta_decode_gpu_impl(
                     if (lid < head_dim) {
                         float n = out_local[lid] * out_scale * norm_w_ptr[lid];
                         float gate_val = (Act == GateActivation::Silu) ? silu_dev(z_reg) : sigmoid_dev(z_reg);
-                        out_ptr[hv * head_dim + lid] = bf16(n * gate_val);
+                        out_ptr[t * kv_dim + hv * head_dim + lid] = bf16(n * gate_val);
+                    }
+                    };
+                    if constexpr (Verify) {
+                        for (int r = 0; r < rows; ++r) {
+                            update_row(r);
+                            item.barrier(sycl::access::fence_space::local_space);
+                        }
+                    } else {
+                        update_row(0);
                     }
                     if (conv_head_dev) {
                         item.barrier(sycl::access::fence_space::local_space);
@@ -333,13 +352,13 @@ void run_linear_delta_decode_gpu_impl(
                     ctx, qkv_ptr, qkv_dim, conv_state_ptr,
                     qkv_dim, conv_rows, conv_head_dev, 1);
             } else {
-                commit_linear_conv_history(ctx, qkv_ptr, qkv_dim, conv_state_ptr,
-                                           qkv_dim, conv_rows, conv_head, 1);
+                commit_linear_conv_history(ctx, qkv_ptr, stride, conv_state_ptr,
+                                           qkv_dim, conv_rows, conv_head, rows);
             }
         }
         state.device_state_dirty = true;
         if (!conv_head_dev && conv_rows > 0) {
-            state.conv_head = (conv_head + 1) % conv_rows;
+            state.conv_head = (conv_head + rows) % conv_rows;
         }
         return;
     }
@@ -979,13 +998,20 @@ void run_linear_delta_prefill_gpu_batched(
     bf16* out_ptr,
     int seq_len, bool decode_order, bool force_prefetch, bool defer_grouped_history,
     const float* state_in_override) {
-    if (decode_order && seq_len >= 1 && seq_len <= 4) {
+    if (decode_order && seq_len >= 1 && seq_len <= 8) {
         if (state_in_override && state_in_override != state.state) {
             ctx.queue().memcpy(state.state, state_in_override,
                                static_cast<size_t>(geom.v_heads) * geom.head_k_dim * geom.head_v_dim * sizeof(float));
         }
-        // Reuse the actual decode kernel: matching the source-level sum grouping
-        // alone did not produce bitwise recurrent trajectories on DG2.
+        if (seq_len > 1 && geom.gate_act == GateActivation::Silu && !state.conv_head_dev &&
+            geom.v_heads > geom.q_heads && supports_default_grouped_linear_delta_fastpath(
+                geom.q_heads, geom.v_heads, geom.head_k_dim, geom.head_v_dim, geom.kernel, geom.conv_rows)) {
+            run_linear_delta_decode_gpu_impl<GateActivation::Silu, true>(
+                ctx, geom, weights, state, fused_ptr, fused_ptr + geom.qkv_dim,
+                fused_ptr + geom.qkv_dim + geom.z_dim, fused_ptr + geom.qkv_dim + geom.z_dim + geom.v_heads,
+                out_ptr, defer_grouped_history, seq_len);
+            return;
+        }
         for (int r = 0; r < seq_len; ++r) {
             const bf16* row = fused_ptr + size_t(r) * geom.all_dim;
             run_linear_delta_decode_gpu(ctx, geom, weights, state, row, row + geom.qkv_dim,

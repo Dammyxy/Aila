@@ -277,6 +277,7 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
 
         // 4. Load model weights
         AILA_LOG_INFO("[4/4] Loading model weights...");
+        const auto weights_start = std::chrono::steady_clock::now();
         const bool skip_q35_vision = aila::env::read_flag("AILA_Q35_SKIP_VISION", false);
         const bool skip_q4e_vision = aila::env::read_flag("AILA_Q4E_SKIP_VISION", false);
         const bool q35_use_lazy =
@@ -292,6 +293,7 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             weights_ = std::make_unique<ModelWeights>(LoadModelWeightsFromDir(model_dir, *ctx_));
         }
 
+        const auto weights_mapped = std::chrono::steady_clock::now();
         // Retain DiffusionGemma vision weights unless explicitly released by env
         const bool release_dg_vision = aila::env::read_flag("AILA_DG_RELEASE_VISION", false);
         if (model_spec_.family == ModelFamily::DiffusionGemma && release_dg_vision) {
@@ -392,11 +394,13 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             backend_ = std::make_unique<Qwen3Backend>();
         }
 
+        const auto backend_start = std::chrono::steady_clock::now();
         std::string backend_error;
         if (!backend_->load(*ctx_, *weights_, model_spec_, max_seq_len, &backend_error)) {
             AILA_LOG_ERROR("Failed to initialize model backend: %s", backend_error.c_str());
             return false;
         }
+        const auto backend_done = std::chrono::steady_clock::now();
 
         if (model_spec_.family == ModelFamily::Qwen3TTS) {
             auto tts_backend = dynamic_cast<Qwen3TTSBackend*>(backend_.get());
@@ -503,6 +507,13 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         auto* q4e_warmup_backend=dynamic_cast<Qwen4ExpBnb4Backend*>(backend_.get());
         if(q4e_warmup_backend)q4e_warmup_backend->SetColdEpochEnabled(false);
         std::string dflash2_dir = aila::env::read_string("AILA_DFLASH2_MODEL", "");
+        if (dynamic_cast<Qwen35HybridBackend*>(backend_.get())) {
+            const auto mtpFile = aila::env::read_string("AILA_Q35_MTP_MODEL", "");
+            if (!mtpFile.empty()) {
+                if (!dflash2_dir.empty()) throw std::invalid_argument("Choose either Q35 MTP or DFlash2, not both");
+                dflash2_dir = mtpFile;
+            }
+        }
         bool requested_engine_mtp = q4e_warmup_backend != nullptr &&
             (aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false) ||
              aila::env::read_flag("AILA_Q4E_SERVER_MTP", false));
@@ -517,6 +528,7 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                 mtp_state_ = mtp_->CreateState();
             }
         }
+        const auto draft_start = std::chrono::steady_clock::now();
         if (!dflash2_dir.empty()) {
             aila::DFlash2LoadOptions df_opts;
             df_opts.codebooks_on_host = !aila::env::read_flag("AILA_DFLASH2_GPU_CODEBOOKS", false);
@@ -538,10 +550,18 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             }
             dflash2_state_ = df_rt->CreateState(*ctx_, backend_->max_seq_len());
             dflash2_ = std::move(df_rt);
-            AILA_LOG_INFO("[DFlash2] Opt-in drafter ready from %s (quant=%s, codebooks_on_host=%d, block_size=%d)",
-                          dflash2_dir.c_str(), aila::DFlash2QuantModeName(df_opts.quant_mode),
-                          df_opts.codebooks_on_host ? 1 : 0,
-                          dflash2_->Draft().Config().block_size);
+            if (!dflash2_->IsQ35Mtp()) {
+                AILA_LOG_INFO("[DFlash2] Opt-in drafter ready from %s (quant=%s, codebooks_on_host=%d, block_size=%d)",
+                              dflash2_dir.c_str(), aila::DFlash2QuantModeName(df_opts.quant_mode),
+                              df_opts.codebooks_on_host ? 1 : 0, dflash2_->Config().block_size);
+            }
+        }
+        if (model_spec_.family == ModelFamily::Qwen35Hybrid) {
+            const auto now = std::chrono::steady_clock::now();
+            const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+            AILA_LOG_INFO("[Qwen3.5 load] weights=%.1fms backend=%.1fms draft=%.1fms total=%.1fms",
+                          ms(weights_start, weights_mapped), ms(backend_start, backend_done),
+                          ms(draft_start, now), ms(weights_start, now));
         }
         if (q4e_warmup_backend && weights_) {
             std::vector<std::string> keep_prefixes;

@@ -360,6 +360,7 @@ int main(int argc, char** argv) {
     gen_config.repetition_penalty = opts.repetition_penalty;
     gen_config.presence_penalty   = opts.presence_penalty;
     gen_config.frequency_penalty  = opts.frequency_penalty;
+    gen_config.explicit_sampling = opts.explicit_sampling;
 
     // Single-shot messages JSON mode
     if (!opts.messages_json_path.empty()) {

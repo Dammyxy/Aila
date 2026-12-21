@@ -663,6 +663,16 @@ namespace ops {
     void mask_banned_logits_bf16(Context& ctx, Tensor& logits, int rows,
                                  int vocab_size, const std::vector<int>& banned_ids);
 
+    // A verification row is conditioned on committed output plus the already
+    // accepted prefix of this block. Export top_k entries, zeroing discarded mass.
+    int sample_penalized_row(Context& ctx, const sycl::ext::oneapi::bfloat16* device_row,
+                             int vocab_size, const GenerationConfig& config,
+                             const std::vector<int>& generated, const std::vector<int>& accepted,
+                             std::mt19937& rng, const std::vector<int>* banned,
+                             int32_t* ids, float* probabilities);
+    bool can_use_dflash2_sampling(int vocab_size, const GenerationConfig& config,
+                                  bool supports_penalties);
+
     // Check whether the current generation config can use the device-side
     // no-penalty sampling fast path.
     bool can_use_device_sampling(int vocab_size, const GenerationConfig& gen_config);

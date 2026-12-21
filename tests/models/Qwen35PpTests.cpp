@@ -152,6 +152,26 @@ GoldenRecord run_workload(Context& ctx,
 
     GoldenRecord rec;
 
+    // The CLI calls the options-bearing virtual overload, not the explicit
+    // session API. A short continuation must return its last row, not row 0.
+    IModelBackend& cli = backend;
+    const auto tail = tokenizer.encode("<think>\n</think>\n");
+    require(tail.size() > 1 && tail.size() <= 16, "Expected a short no-think suffix");
+    auto submit = [&](const std::vector<int>& ids, bool need_logits) -> Tensor& {
+        ctx.memcpy_h2d(ids_dev.data(), ids.data(), ids.size() * sizeof(int));
+        ForwardOptions opts;
+        opts.need_logits = need_logits;
+        opts.host_token_ids = ids.data();
+        return cli.forward(ctx, ids_dev.data_as<int>(), static_cast<int>(ids.size()), opts);
+    };
+    require(!submit(prompt_a, false).valid(), "Intermediate prefill returned unused logits");
+    const auto actual = read_logits_f32(ctx, submit(tail, true), cli.vocab_size());
+    cli.reset();
+    forward_logits(ctx, backend, *session, ids_dev, prompt_a);
+    const auto expected = forward_logits(ctx, backend, *session, ids_dev, tail);
+    require(actual == expected, "CLI incremental prefill did not return the last valid row");
+    backend.Reset(*session);
+
     // 1. Prefill + Single Decode (24 greedy tokens)
     std::cout << "[Q35PPTest] 1. Prefill + Single Decode (24 tokens)...\n";
     rec.prefill_logits = forward_logits(ctx, backend, *session, ids_dev, prompt_a);
@@ -227,6 +247,7 @@ GoldenRecord run_workload(Context& ctx,
         auto df_state = rt.CreateState(ctx, 2048);
         std::vector<int32_t> prompt_i32(prompt_a.begin(), prompt_a.end());
         int32_t anchor = rt.PrefillQwen35(ctx, backend, *session, *df_state, prompt_i32);
+        std::vector<bf16> checked;
         std::vector<int> df_tokens;
         df_tokens.reserve(24);
         df_tokens.push_back(anchor);
@@ -234,12 +255,15 @@ GoldenRecord run_workload(Context& ctx,
         while (static_cast<int>(df_tokens.size()) < 24) {
             const int rem = 24 - static_cast<int>(df_tokens.size());
             auto step = rt.StepGreedyQwen35(ctx, backend, *session, *df_state, anchor, rem, never_eos);
+            const auto& rows = rt.CheckedQ35Logits();
+            checked.insert(checked.end(), rows.begin(), rows.end());
             for (int32_t t : step.emitted_tokens) {
                 df_tokens.push_back(t);
             }
             anchor = step.next_anchor;
             if (step.stopped_eos || step.stopped_budget) break;
         }
+        rt.SyncPendingL0(); // df_state is destroyed before rt and owns the tail KV.
         require(df_tokens.size() == rec.single_decode_tokens.size(),
                 "DFlash2 emitted token count mismatch");
         for (size_t i = 0; i < df_tokens.size(); ++i) {
@@ -249,6 +273,42 @@ GoldenRecord run_workload(Context& ctx,
                     " expected=" + std::to_string(rec.single_decode_tokens[i]));
         }
         std::cout << "  DFlash2 parity: 24/24 exact token matches (" << rt.Stats().FormatSummary() << ")\n";
+        // Top-1 sampling is deterministic, including the second half of an
+        // eight-row verification block and a truncated final acceptance.
+        backend.Reset(*session);
+        df_state->Reset();
+        std::mt19937 rng(42);
+        aila::DFlash2DraftSamplingParams sampling{};
+        sampling.do_sample = true;
+        sampling.rng = &rng;
+        sampling.top_k = 1;
+        anchor = rt.PrefillQwen35(ctx, backend, *session, *df_state, prompt_i32, &sampling);
+        std::vector<int> sampled{anchor};
+        while (sampled.size() < df_tokens.size()) {
+            const int rem = static_cast<int>(df_tokens.size() - sampled.size());
+            auto step = rt.StepQwen35(ctx, backend, *session, *df_state, anchor, rem, never_eos, &sampling);
+            rt.SyncPendingL0();
+            require(!step.emitted_tokens.empty(), "sampled window did not make progress");
+            sampled.insert(sampled.end(), step.emitted_tokens.begin(), step.emitted_tokens.end());
+            anchor = step.next_anchor;
+        }
+        require(sampled == df_tokens, "top-1 DFlash2 sampling differs from ordinary greedy decode");
+        if (!checked.empty()) {
+            backend.Reset(*session);
+            forward_logits(ctx, backend, *session, ids_dev, prompt_a);
+            const int vocab = backend.vocab_size();
+            require(checked.size() == 23u * vocab, "missing verified logits");
+            size_t different = 0;
+            for (int r = 0; r < 23; ++r) {
+                auto one = forward_logits(ctx, backend, *session, ids_dev, {df_tokens[r]});
+                for (int col = 0; col < vocab; ++col) {
+                    if (one[col] != static_cast<float>(checked[r * vocab + col])) ++different;
+                }
+            }
+            std::cout << "  Speculative vs single-row target logits: " << different << " different / " << checked.size() << "\n";
+            require(different == 0, "verification arithmetic diverged from ordinary decode");
+        }
+        std::cout << "  DFlash2 sampled top-1 parity: 24/24 exact token matches\n";
     }
 
     return rec;
@@ -258,7 +318,7 @@ GoldenRecord run_workload(Context& ctx,
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        std::cout << "Usage: " << argv[0] << " <model_dir> <--record|--verify> <golden_path> [--dflash2-model <draft_dir>]\n";
+        std::cout << "Usage: " << argv[0] << " <model_dir> <--record|--verify> <golden_path> [--dflash2-model <draft_dir>] [--row-golden <path>]\n";
         return 77;
     }
     try {
@@ -266,10 +326,13 @@ int main(int argc, char** argv) {
         const std::string mode = argv[2];
         const std::string golden_path = argv[3];
         std::string dflash2_dir;
+        std::string row_golden;
         for (int i = 4; i < argc; ++i) {
             const std::string a = argv[i];
             if (a == "--dflash2-model" && i + 1 < argc) {
                 dflash2_dir = argv[++i];
+            } else if (a == "--row-golden" && i + 1 < argc) {
+                row_golden = argv[++i];
             } else {
                 std::cerr << "Unknown argument: " << a << "\n";
                 return 2;
@@ -289,6 +352,37 @@ int main(int argc, char** argv) {
         require(backend.load(ctx, weights, spec, /*max_seq_len=*/2048, &err),
                 "Qwen35HybridBackend::load failed: " + err);
 
+        if (!row_golden.empty()) {
+            // Compare every BF16 bit, not just greedy winners. Seven draft
+            // rows and eight target rows have different final kernel shapes.
+            const auto prompt = tokenizer.encode("Check every output row of these short continuations.");
+            require(prompt.size() >= 8, "Row-golden prompt is too short");
+            auto s = backend.CreateSession(ctx, 4);
+            auto ids = Tensor::allocate(ctx, {static_cast<int64_t>(prompt.size())}, aila::DType::s32);
+            std::vector<uint16_t> values(size_t(15) * backend.vocab_size());
+            size_t offset = 0;
+            for (int rows : {7, 8}) {
+                backend.Reset(*s);
+                forward_logits(ctx, backend, *s, ids, prompt);
+                ctx.memcpy_h2d(ids.data(), prompt.data(), rows * sizeof(int));
+                auto& logits = backend.ForwardLegacyLogits(ctx, *s, ids.data_as<int>(), rows);
+                require(logits.shape(0) >= rows, "Missing multi-row logits");
+                const size_t count = size_t(rows) * backend.vocab_size();
+                ctx.memcpy_d2h(values.data() + offset, logits.data(), count * sizeof(uint16_t));
+                offset += count;
+            }
+            const auto bytes = static_cast<std::streamsize>(values.size() * sizeof(uint16_t));
+            if (mode == "--record") {
+                std::ofstream out(row_golden, std::ios::binary);
+                require(bool(out.write(reinterpret_cast<const char*>(values.data()), bytes)), "Cannot write row golden");
+            } else {
+                std::ifstream in(row_golden, std::ios::binary);
+                std::vector<uint16_t> expected(values.size());
+                require(bool(in.read(reinterpret_cast<char*>(expected.data()), bytes)), "Cannot read row golden");
+                require(values == expected, "7/8-row logits differ from the single-head baseline");
+                std::cout << "  Exact BF16 logit matches: " << values.size() << "\n";
+            }
+        }
         auto cur = run_workload(ctx, backend, tokenizer, dflash2_dir);
         if (mode == "--record") {
             save_golden(golden_path, cur);

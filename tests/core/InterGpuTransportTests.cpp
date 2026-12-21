@@ -181,6 +181,13 @@ void run_pipelined_suite(Context& ctx0, Context& ctx1, bool expect_shared, const
         transport->CopyDeviceToDevice(ctx0, src_hidden_dev, ctx1, dst_hidden_dev, sz);
         ctx1.memcpy_d2h(dst_h.data(), dst_hidden_dev, sz);
         require(verify_bytes(dst_h, src_h), "CopyDeviceToDevice payload mismatch");
+        // Q8 PP sends hidden rows to the head, then logits back through the
+        // same transport. Use a different payload to catch stale scratch.
+        fill_bytes(src_h, 0xD7);
+        ctx1.memcpy_h2d(dst_hidden_dev, src_h.data(), sz);
+        transport->CopyDeviceToDevice(ctx1, dst_hidden_dev, ctx0, src_hidden_dev, sz);
+        ctx0.memcpy_d2h(dst_h.data(), src_hidden_dev, sz);
+        require(verify_bytes(dst_h, src_h), "Reverse CopyDeviceToDevice payload mismatch");
     }
     std::cout << "  [" << label << "] CopyDeviceToDevice (20 KiB + 16 MiB) -> OK\n";
 

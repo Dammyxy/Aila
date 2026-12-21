@@ -578,6 +578,13 @@ inline float dot_f32_bf16_host(const float* ctx_vec, const bf16* succ_row, int r
 
 } // namespace
 
+// The anchor is already visible in the draft input. Reduce the extra weight
+// of the first two predecessor edges, then use the full learned score. Only
+// proposal ranking changes; the target must still verify each token.
+static inline float greedy_edge_weight(int slot, bool calibrate) {
+    return !calibrate || slot >= 2 ? 1.0f : (slot == 0 ? 0.5f : 0.75f);
+}
+
 void dflash2_selector_greedy_host(
     const bf16* proj_h_host,
     const int32_t* cand_ids_host,
@@ -591,7 +598,8 @@ void dflash2_selector_greedy_host(
     int anchor_token_id,
     int32_t* out_tokens_host,
     float* out_margins_host,
-    const std::vector<int>* banned_tokens) {
+    const std::vector<int>* banned_tokens,
+    bool calibrate_greedy) {
     if (slots <= 0 || top_k <= 0 || rank <= 0) return;
     auto is_banned = [&](int32_t cid) -> bool {
         if (!banned_tokens || banned_tokens->empty()) return false;
@@ -633,7 +641,7 @@ void dflash2_selector_greedy_host(
             const int32_t cid = c_ids[c];
             const bf16* succ_row = succ_codebook_host + static_cast<size_t>(cid) * static_cast<size_t>(rank);
             const float dot = dot_f32_bf16_host(ctx_vec, succ_row, rank);
-            const float score = u_vals[c] + dot;
+            const float score = u_vals[c] + greedy_edge_weight(e, calibrate_greedy) * dot;
             if (score > fallback_best) {
                 fallback_best = score;
                 fallback_tok = cid;
@@ -813,7 +821,8 @@ void dflash2_selector_greedy_device(
     int rank,
     int vocab_size,
     int anchor_token_id,
-    int32_t* out_tokens_dev) {
+    int32_t* out_tokens_dev,
+    bool calibrate_greedy) {
     if (slots <= 0 || top_k <= 0 || rank <= 0) return;
     if (top_k > kTopkMaxK || rank > 512) {
         throw std::invalid_argument("dflash2_selector_greedy_device: top_k or rank exceeds limits");
@@ -859,7 +868,7 @@ void dflash2_selector_greedy_device(
                             item.barrier(sycl::access::fence_space::local_space);
                         }
                         if (lid == 0) {
-                            const float sc = u_vals[c] + sm_red[0];
+                            const float sc = u_vals[c] + greedy_edge_weight(e, calibrate_greedy) * sm_red[0];
                             if (sc > best_score) {
                                 best_score = sc;
                                 best_tok = cid;

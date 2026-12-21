@@ -154,6 +154,7 @@ public:
     void SetSharedEmbedHost(const HostTensorView& view) noexcept { embed_host_ = view; }
     const PipelineStageConfig& pipeline_stage_config() const noexcept { return stage_cfg_; }
     bool is_pipeline_head() const noexcept { return !pp_peers_.empty(); }
+    int DefaultPrefillChunk() const;
     bool is_pipeline_stage() const noexcept { return stage_cfg_.is_pipeline(); }
     int pipeline_stage_count() const noexcept { return stage_cfg_.stage_count; }
     int stage_layer_begin() const noexcept {
@@ -189,6 +190,8 @@ public:
                     std::string* error_message = nullptr) override;
 
     Tensor& forward(Context& ctx, const int* token_ids_device, int seq_len) override;
+    Tensor& forward(Context& ctx, const int* token_ids_device, int seq_len,
+                    const ForwardOptions& options) override;
     void reset() override;
     bool truncate_kv_cache(int new_len) override;
     int get_current_context_len() const override {
@@ -395,7 +398,7 @@ private:
                                           LayerCache* const* caches, int count,
                                           Tensor& linear_all_src, Tensor& out_dst);
     void run_linear_delta_prefill_gpu_batched(Context& ctx, Layer& layer, LayerCache& cache,
-                                              Tensor& fused_all, Tensor& out_dst, int seq_len);
+                                              Tensor& fused_all, Tensor& out_dst, int seq_len, bool decode_order = false);
 
     bool use_decode_jm_custom_path(int seq_len) const;
     bool use_decode_ffn_custom_path(int seq_len) const;
@@ -443,6 +446,7 @@ private:
     Tensor* final_norm_weight_ = nullptr;
     Linear lm_head_;
     bool lm_head_q8_enabled_ = false;
+    bool q8_paired_rows_ = false;
     Tensor lm_head_q8_weight_;
     Tensor lm_head_q8_scale_;
     Tensor batchLogits_, batchLogitsView_;

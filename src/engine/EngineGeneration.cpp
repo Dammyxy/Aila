@@ -76,9 +76,8 @@ Tensor* InferenceEngine::forward_prompt_tokens(const std::vector<int>& token_ids
 
         int chunk_size = len;
         if (model_spec_.family == ModelFamily::Qwen35Hybrid || model_spec_.family == ModelFamily::Qwen4Exp) {
-            const int default_chunk = (model_spec_.family == ModelFamily::Qwen4Exp)
-                ? 8192
-                : (model_spec_.qwen35_text.hidden_size >= 4096 ? 256 : 512);
+            const auto* q35 = dynamic_cast<const Qwen35HybridBackend*>(backend_.get());
+            const int default_chunk = q35 ? q35->DefaultPrefillChunk() : 8192;
             int configured = aila::env::read_int("AILA_Q35_PREFILL_CHUNK", default_chunk);
             if (configured > 0) {
                 chunk_size = std::max(1, std::min(configured, len));
@@ -114,6 +113,9 @@ Tensor* InferenceEngine::forward_prompt_tokens(const std::vector<int>& token_ids
                     : (prompt_phase ? end - next : -1);
             slice_options.capture_snapshot = options.snapshot_policy == SnapshotPolicy::ReusablePrefix &&
                 (options.capture_snapshot || (snapshot_after_len > 0 && next == snapshot_after_len));
+            if (model_spec_.family == ModelFamily::Qwen35Hybrid) {
+                slice_options.host_token_ids = token_ids.data() + pos;
+            }
             // Qwen4Exp gathers embedding rows from the host mmap, so a prompt
             // slice never needs its ids in device memory: the ids stay in the
             // caller's vector and the backend skips the device readback. A
@@ -379,23 +381,23 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
         GenerationConfig tuned_cfg = gen_config;
         if (model_spec_.family == ModelFamily::Qwen35Hybrid && tuned_cfg.do_sample) {
             bool tuned = false;
-            if (tuned_cfg.repetition_penalty <= 1.0f) {
+            if (!gen_config.explicit_sampling.repetition && tuned_cfg.repetition_penalty <= 1.0f) {
                 tuned_cfg.repetition_penalty = 1.12f;
                 tuned = true;
             }
-            if (tuned_cfg.presence_penalty == 0.0f) {
+            if (!gen_config.explicit_sampling.presence && tuned_cfg.presence_penalty == 0.0f) {
                 tuned_cfg.presence_penalty = 0.05f;
                 tuned = true;
             }
-            if (tuned_cfg.frequency_penalty == 0.0f) {
+            if (!gen_config.explicit_sampling.frequency && tuned_cfg.frequency_penalty == 0.0f) {
                 tuned_cfg.frequency_penalty = 0.10f;
                 tuned = true;
             }
-            if (tuned_cfg.top_k < 30) {
+            if (!gen_config.explicit_sampling.top_k && tuned_cfg.top_k < 30) {
                 tuned_cfg.top_k = 40;
                 tuned = true;
             }
-            if (tuned_cfg.temperature < 0.75f) {
+            if (!gen_config.explicit_sampling.temperature && tuned_cfg.temperature < 0.75f) {
                 tuned_cfg.temperature = 0.80f;
                 tuned = true;
             }
@@ -969,16 +971,20 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
         }
 
         if (dflash2_ && dflash2_state_) {
-            const bool df_sample_ok = !tuned_cfg.do_sample ||
-                ops::can_use_device_sampling(config_.vocab_size, tuned_cfg);
+            const bool df_sample_ok = tuned_cfg.do_sample
+                ? ops::can_use_dflash2_sampling(config_.vocab_size, tuned_cfg,
+                                                model_spec_.family == ModelFamily::Qwen35Hybrid)
+                : !tuned_cfg.has_penalties();
             const bool dflash2_eligible =
                 (total_vision_tokens == 0 && total_audio_tokens == 0) &&
-                df_sample_ok && !tuned_cfg.has_penalties() &&
+                df_sample_ok &&
                 (gen_config.thinking_budget_tokens <= 0) &&
                 (model_spec_.family == ModelFamily::Qwen4Exp || model_spec_.family == ModelFamily::Qwen35Hybrid);
             if (!dflash2_eligible) {
                 if (!dflash2_fallback_logged_) {
-                    AILA_LOG_WARN("[DFlash2] Falling back to normal decode (requires text-only without penalties, thinking budget, or top-k > 64)");
+                    AILA_LOG_WARN("[DFlash2] Falling back to normal decode (media=%d thinking_budget=%d sampling_ok=%d top_k=%d penalties=%d)",
+                                  int(total_vision_tokens > 0 || total_audio_tokens > 0), gen_config.thinking_budget_tokens,
+                                  int(df_sample_ok), tuned_cfg.top_k, int(tuned_cfg.has_penalties()));
                     dflash2_fallback_logged_ = true;
                 }
             } else {
@@ -993,6 +999,8 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                     (gen_config.do_sample && gen_config.use_fixed_seed)
                         ? static_cast<uint32_t>(tuned_cfg.sampling_seed)
                         : std::random_device{}());
+                std::vector<int> generated_token_ids;
+                generated_token_ids.reserve(static_cast<size_t>(std::min(max_new_tokens, 4096)));
                 aila::DFlash2DraftSamplingParams df_sample{};
                 const aila::DFlash2DraftSamplingParams* df_sample_ptr = nullptr;
                 if (tuned_cfg.do_sample) {
@@ -1001,6 +1009,10 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                     df_sample.top_k = tuned_cfg.top_k;
                     df_sample.top_p = std::clamp(tuned_cfg.top_p, 1e-6f, 1.0f);
                     df_sample.rng = &df_rng;
+                    if (tuned_cfg.has_penalties()) {
+                        df_sample.penalty_config = &tuned_cfg;
+                        df_sample.generated_ids = &generated_token_ids;
+                    }
                     df_sample_ptr = &df_sample;
                 }
 
@@ -1016,12 +1028,10 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                         *ctx_, *q4e_df, q4e_df->DefaultSession(*ctx_), *dflash2_state_, prompt_i32, df_sample_ptr);
                 } else {
                     anchor_tok = dflash2_->PrefillQwen35(
-                        *ctx_, *q35_df, q35_df->DefaultSession(*ctx_), *dflash2_state_, prompt_i32, df_sample_ptr);
+                        *ctx_, *q35_df, q35_df->DefaultSession(*ctx_), *dflash2_state_, prompt_i32, df_sample_ptr,
+                        recurrent_prefill_anchor, static_cast<int>(token_input_staging_.numel()));
                 }
                 auto t_df_prefill = std::chrono::high_resolution_clock::now();
-
-                std::vector<int> generated_token_ids;
-                generated_token_ids.reserve(static_cast<size_t>(std::min(max_new_tokens, 4096)));
                 std::string output_text;
                 bool streaming = (token_callback != nullptr);
                 bool think_prefix_restored = false;
@@ -1074,7 +1084,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
 
                 auto is_eos_fn = [&](int32_t tok) { return tokenizer_.is_eos(tok); };
                 if (max_new_tokens > 0 && emit_df_token(anchor_tok)) {
-                    const int B = dflash2_->Draft().Config().block_size;
+                    const int B = dflash2_->Config().block_size;
                     while (generated_count < max_new_tokens && !stop_decode) {
                         const int cur_len = backend_->get_current_context_len();
                         if (cur_len + B > backend_->max_seq_len()) break;
@@ -1096,6 +1106,9 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                     }
                 }
 
+                // The final draft KV append can still be running on the tail
+                // when the generation budget is exhausted and state is reset.
+                dflash2_->SyncPendingL0();
                 auto t_df_end = std::chrono::high_resolution_clock::now();
                 const double prefill_ms = std::chrono::duration<double, std::milli>(t_df_prefill - t_df_start).count();
                 const double decode_ms = std::chrono::duration<double, std::milli>(t_df_end - t_df_prefill).count();

@@ -117,6 +117,10 @@ public:
     Bnb4BitLinear& operator=(const Bnb4BitLinear&) = delete;
 
     bool init(Context& ctx, const Bnb4BitWeightRef& weight, std::string* error_message = nullptr);
+    // Packed weights and codebook are resident. Expand the mapped scales in
+    // reusable host scratch without uploading and reading back side tensors.
+    void init_from_host(Context& ctx, const Bnb4BitHostWeightRef& host,
+                        Tensor& packed, Tensor& codebook, Tensor& staging);
     bool init_fused_rows(Context& ctx,
                          const Bnb4BitLinear& first,
                          const Bnb4BitLinear& second,

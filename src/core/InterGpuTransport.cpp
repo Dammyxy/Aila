@@ -416,6 +416,13 @@ private:
     void ensure_scratch_locked(const sycl::context& sctx, const sycl::context& dctx, size_t need_bytes) {
         const size_t want = align_up(std::max<size_t>(need_bytes, 4096), 4096);
         const bool same_ctx = (sctx == dctx);
+        // Synchronous transfers finish before releasing scratch_mu_. Reverse
+        // traffic can therefore reuse the two pinned buffers in reverse order.
+        if (!same_ctx && scratch_src_ctx_ == dctx && scratch_dst_ctx_ == sctx && scratch_cap_ >= want) {
+            scratch_src_ctx_.swap(scratch_dst_ctx_);
+            scratch_src_.swap(scratch_dst_);
+            return;
+        }
         if (scratch_src_ctx_.has_value() && scratch_dst_ctx_.has_value() &&
             *scratch_src_ctx_ == sctx && *scratch_dst_ctx_ == dctx &&
             scratch_cap_ >= want && scratch_src_[0] && scratch_src_[1] &&

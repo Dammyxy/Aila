@@ -369,7 +369,7 @@ StepResult RequestState::StepLocked(size_t outputSlots) {
                 else maxWindowLimit = std::min(maxWindowLimit, remTool);
             }
             const bool eligible = outputSlots >= 2 && session->SupportsDecodeWindow() && sampleWindowOk &&
-                g.repetition_penalty == 1.0f && g.presence_penalty == 0.0f && g.frequency_penalty == 0.0f &&
+                (!g.has_penalties() || (g.do_sample && session->SupportsPenalizedWindow())) &&
                 thinkingWindowOk && !options.forceHostSampling && !options.legacyPrefillLogits &&
                 maxWindowLimit >= 2;
             if (eligible) {

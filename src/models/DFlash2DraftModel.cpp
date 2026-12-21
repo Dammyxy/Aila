@@ -1225,6 +1225,8 @@ bool DFlash2DraftModel::Load(Context& ctx,
     ctx_ = &ctx;
     cfg_ = cfg;
     codebooks_on_host_ = options.codebooks_on_host;
+    calibrate_greedy_ = options.calibrate_greedy && !cfg.is_causal && cfg.block_size == 8 &&
+                        options.quant_mode == DFlash2QuantMode::BF16;
     quant_mode_ = options.quant_mode;
 
     fc_w_ = Tensor{};
@@ -1880,7 +1882,8 @@ void DFlash2DraftModel::SelectTokensFromTopK(Context& ctx,
                 proposals, K, R, cfg_.vocab_size, anchor_token_id,
                 out_tokens.data(),
                 out_margins ? out_margins->data() : nullptr,
-                sample_params ? sample_params->banned_tokens : nullptr);
+                sample_params ? sample_params->banned_tokens : nullptr,
+                calibrate_greedy_);
         }
     } else {
         ::ops::dflash2_selector_greedy_device(
@@ -1891,7 +1894,7 @@ void DFlash2DraftModel::SelectTokensFromTopK(Context& ctx,
             pred_codebook_dev_.data_as<bf16>(),
             succ_codebook_dev_.data_as<bf16>(),
             proposals, K, R, cfg_.vocab_size, anchor_token_id,
-            selected_toks_dev_.data_as<int32_t>());
+            selected_toks_dev_.data_as<int32_t>(), calibrate_greedy_);
         ctx.memcpy_d2h(out_tokens.data(), selected_toks_dev_.data(),
                        static_cast<size_t>(proposals) * sizeof(int32_t));
         if (out_margins) out_margins->clear();
@@ -2446,7 +2449,8 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                 proposals, K, R, V, anchor_token_id,
                 out_tokens.data(),
                 out_margins ? out_margins->data() : nullptr,
-                sample_params ? sample_params->banned_tokens : nullptr);
+                sample_params ? sample_params->banned_tokens : nullptr,
+                calibrate_greedy_);
         }
     } else {
         ::ops::dflash2_selector_greedy_device(
@@ -2457,7 +2461,7 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
             pred_codebook_dev_.data_as<bf16>(),
             succ_codebook_dev_.data_as<bf16>(),
             proposals, K, R, V, anchor_token_id,
-            selected_toks_dev_.data_as<int32_t>());
+            selected_toks_dev_.data_as<int32_t>(), calibrate_greedy_);
         ctx.memcpy_d2h(out_tokens.data(), selected_toks_dev_.data(),
                        static_cast<size_t>(proposals) * sizeof(int32_t));
         if (out_margins) out_margins->clear();

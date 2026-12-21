@@ -229,8 +229,14 @@ Window mode is a quality/speed trade-off. Keep `WINDOW=0` for strict quality par
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `AILA_Q35_PREFILL_CHUNK` | int | `512` (`256` if `hidden_size >= 4096`) | Qwen3.5 prompt prefill chunk size. Caps temporary attention/runtime scratch memory during long prompt or incremental prefill (27B-class models default to `256` to preserve 16 GB VRAM headroom). Set to `0` to disable chunking |
+| `AILA_Q35_PREFILL_CHUNK` | int | `2048` (automatic PP) | Qwen3.5 CLI prompt slice size. Automatic PP overlaps 256- or 512-token micro-chunks. Explicit PP micro-chunk settings retain a 512-token slice, or single-device sizing when disabled. Single-GPU uses 256 for DFlash2 or large models, otherwise 512. Set `0` to disable outer CLI chunking for normal generation. |
 | `AILA_Q35_PREFILL_STEP` | int | `64` | Qwen3.5 DeltaNet recurrent-state checkpoint interval used for context rollback; must be positive. Follows `Env > --q35-prefill-step > default` precedence |
+| `AILA_Q35_ADAPTIVE` | bool | `0` | Greedy only. Measure ordinary decode on low-yield requests, back off when windows cost more per token and periodically retry. Sampling does not use wall-clock routing. |
+| `AILA_Q35_COPY_DRAFT` | bool | `0` | Greedy only. Propose a previous continuation after an exact six-token or longer suffix match; the target still verifies every token. Requires DFlash2 or Q35 MTP. |
+| `AILA_Q35_MTP_MODEL` | file | unset | Dense Qwen3.5/3.8 BF16 `mtp-bf16.safetensors` head, with `AILA_Q35_HOST_EMBED=1`. Alternative to `--dflash2-model`; do not enable both. Sampling uses deterministic proposals and target rejection sampling. |
+| `AILA_Q35_MTP_DRAFTS` | int | `3` | Number of autoregressive MTP proposals (1–3). |
+| `AILA_Q35_CHECK_TAPS` | bool | `0` | Diagnostic: compare cross-device features bit for bit, check for nonfinite hidden activations and report per-layer moments. Adds host readbacks. |
+| `AILA_Q35_WINDOW_STATS` | bool | `0` | Log each Q35 Worker verification window and cumulative model counters. |
 | `AILA_Q35_PREFILL_TOKENWISE` | bool | `false` | Tokenwise prefill mode (debug only — feeds tokens one at a time) |
 
 ---
@@ -312,7 +318,7 @@ Routed experts are partitioned across two cooperating resident tiers: `Qwen4ExpA
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `AILA_Q35_PREFILL_CHUNK` | int | `8192` (Qwen4Exp) / `512` (Qwen3.5, `256` if `hidden_size >= 4096`) | Maximum prompt slice length per prefill forward. |
+| `AILA_Q35_PREFILL_CHUNK` | int | `8192` (Qwen4Exp) / `2048` (Qwen3.5 automatic PP) | Maximum prompt slice length per prefill forward. Qwen3.5 DFlash2 captures only the prompt suffix retained by the draft KV ring. |
 | `AILA_Q4E_PREFILL_XMX` | bool | `1` | Enable XMX / Aurex GEMM paths for dense NF4 prefill projections. |
 | `AILA_BNB4_ONEDNN_MIN_M` | int | `128` | Legacy variable name (kept for compatibility): minimum sequence length `M` at which dense NF4 projections route to vectorized `dequantize_weight` + Aurex GEMM. |
 | `AILA_Q4E_DIRECT_PREFILL_IO` | bool | `1` | Read/write prefill projection inputs and outputs directly without intermediate scratch copies. |
@@ -354,7 +360,7 @@ Opt-in external block-parallel speculative drafter for `Qwen4Exp` (`Qwen4-35B-A3
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `AILA_DFLASH2_MODEL` | directory path | `""` | Path to a DFlash 2 drafter checkpoint directory (`config.json` + `model.safetensors`). Enables opt-in DFlash 2 speculative decoding on text-only requests for **both greedy and lossless speculative sampling** (`temperature > 0`, `top_p`, `top_k <= 64`, `seed`), with multi-turn snapshot/suspend/resume parity (penalties, `top_k > 64`, `AILA_DEVICE_SAMPLING=0`, and vision requests automatically fall back to standard single-token decode; standalone CLI also requires `thinking_budget <= 0`). CLI/Server flag: `--dflash2-model <path>`. |
+| `AILA_DFLASH2_MODEL` | directory path | `""` | Path to a DFlash 2 drafter checkpoint directory (`config.json` + `model.safetensors`). Enables text-only greedy and speculative sampling (`temperature > 0`, `top_p`, `1 <= top_k <= 64`, `seed`). Qwen3.5 Hybrid sampling honors repetition, presence and frequency penalties using the ordinary FP32 host sampler on verified rows. Explicit CLI sampling options override anti-loop defaults, including neutral penalties. Other backends with penalties, unbounded or larger top-k, `AILA_DEVICE_SAMPLING=0` (sampling), and vision requests use ordinary decode. Standalone CLI also requires `thinking_budget <= 0`. CLI/Server flag: `--dflash2-model <path>`. |
 | `AILA_DFLASH2_QUANT` | string | `"nf4"` | Online drafter weight quantization mode: `nf4`/`q2` (default — 5-layer backbone + `fc` quantized to NF4 `gs=64` with compact BF16 absmax scales; `conv`/`selector`/norms stay BF16, saving `359.8 MB` on Qwen4 and `725.2 MB` on Qwen3.5), `bf16`/`q0` (full BF16), `q1` (NF4 backbone only), `q3` (NF4 all linear including conv/selector). CLI/Server flag: `--dflash2-quant <mode>`. |
 | `AILA_DFLASH2_GPU_CODEBOOKS` | bool | `0` | Keep DFlash 2 predecessor/successor selector codebooks (`~242.5 MB`) in GPU VRAM (`1`) instead of host mmap (`0`, default). CLI/Server flag: `--dflash2-gpu-codebooks` / `--no-dflash2-gpu-codebooks`. |
 | `AILA_DFLASH2_L0_DRAFT` | bool | `1` | Run the entire 5-layer Draft + single-pass 7/8-row ESIMD W8A16 LM Head + Row Top-K + Selector hidden projection inside one persistent native Level Zero Command List (`1`, default) vs. eager SYCL (`0`, debug/parity fallback). |
@@ -525,9 +531,14 @@ See [multi-gpu.md](multi-gpu.md) for deployment examples, mutual-exclusion rules
 | `AILA_PP_DEVICES` | string | unset | Comma-separated GPU indices for pipeline parallelism on `Qwen4Exp` (e.g. `0,1`); CLI equivalent `--pp-devices`. |
 | `AILA_PP_SPLIT` | string | auto (even) | Comma-separated per-stage layer counts for PP (e.g. `20,20`); CLI equivalent `--pp-split`. |
 | `AILA_PP_PREFILL_MICRO_CHUNK` | int | `-1` (auto) | Prefill micro-chunk size for PP double-buffered pipelining (`0` disables); CLI equivalent `--pp-prefill-micro-chunk`. |
+| `AILA_NF4_GEMV_8_ROWS` | bool | `1` | Use a single launch for eight-row standard NF4 projections with input widths ≥4096 divisible by 256 on compatible Aurex builds. Set `0` for separate four-row passes. The verification block stays intact. |
 | `AILA_PP_PINGPONG` | bool | `1` | Enable PP ping-pong scheduling across stages. |
 | `AILA_PP_SPEC_PINGPONG` | bool | `1` | Enable PP ping-pong scheduling during speculative decoding. |
 | `AILA_PP_SHARED_CTX` | bool | platform default | Allow shared Level Zero context across PP stages. |
+| `AILA_Q35_PP_PARALLEL_LOAD` | bool | `1` | Load both Qwen3.5 stages concurrently on two distinct GPUs. Set `0` for sequential loading. Startup logs report stage and total load times. |
+| `AILA_Q35_PP_PINNED_LOAD` | bool | `1` (Windows PP) | Reuse 16 MiB of pinned host memory per stage for weight uploads and expand mapped NF4 scales on the host before upload. Set `0` for direct uploads and device-side metadata staging. |
+| `AILA_Q35_Q8_PAIRED_ROWS` | bool | `1` | Use paired work items for 7/8-row Qwen3.5 Q8 output projections on compatible Aurex builds. Set `0` for separate 4+3/4+4 passes. No second weight table is needed. |
+| `AILA_Q35_DFLASH2_CALIBRATE` | bool | `0` | Opt in to lighter predecessor scores (0.5× and 0.75× for the first two positions) in Qwen3.5 greedy generation with a non-causal 8-token BF16 DFlash2 draft. Acceptance depends on the prompt. Does not change target verification or sampling. |
 | `AILA_PP_PROFILE` | bool | `0` | Emit per-stage PP timing diagnostics. |
 | `AILA_DP_DEVICES` | string | unset | Comma-separated GPU list for `AilaServer` Data Parallelism (e.g. `0,1` or `level_zero:0,level_zero:1`); CLI equivalent `--dp-devices`. |
 | `AILA_DP_PARALLEL_LOAD` | bool | `0` | Set to `1` to launch/load DP workers in parallel instead of sequentially. |

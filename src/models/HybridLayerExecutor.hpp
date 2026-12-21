@@ -96,8 +96,21 @@ struct HybridLayerExecutor {
                         }
                     });
                 } else {
+                    // Verification replays this projection after a partial accept.
+                    // Write directly into the checkpoint instead of a second D2D copy.
+                    Tensor captured;
+                    Tensor* fused = &buf.linear_all;
+                    const auto& hook = model.dflash2_capture_;
+                    const int slot = i - hook.linear_layer_offset;
+                    if (!use_host_grouped_linear && hook.linear_inputs_dev && slot >= 0 &&
+                        seq_len <= hook.linear_inputs_stride) {
+                        auto* dst = hook.linear_inputs_dev + static_cast<size_t>(slot) *
+                                    hook.linear_inputs_stride * model.linear_all_dim_;
+                        captured = Tensor::view(ctx, dst, {seq_len, model.linear_all_dim_});
+                        fused = &captured;
+                    }
                     time_stage(ProfileStage::LinearProj, [&] {
-                        projection.template Forward<HybridProjectionSlot::LinearAll>(ctx, layer, buf.normed, buf.linear_all, seq_len);
+                        projection.template Forward<HybridProjectionSlot::LinearAll>(ctx, layer, buf.normed, *fused, seq_len);
                     });
                     time_stage(ProfileStage::LinearDelta, [&] {
                         if (use_host_grouped_linear) {
@@ -131,20 +144,8 @@ struct HybridLayerExecutor {
                                                   seq_len);
                             return;
                         }
-                        const int lin_slot = i - model.dflash2_capture_.linear_layer_offset;
-                        if (model.dflash2_capture_.linear_inputs_dev &&
-                            lin_slot >= 0 &&
-                            seq_len <= model.dflash2_capture_.linear_inputs_stride) {
-                            bf16* dst_lin = model.dflash2_capture_.linear_inputs_dev +
-                                static_cast<size_t>(lin_slot) *
-                                static_cast<size_t>(model.dflash2_capture_.linear_inputs_stride) *
-                                static_cast<size_t>(model.linear_all_dim_);
-                            ctx.queue().memcpy(
-                                dst_lin, buf.linear_all.data(),
-                                static_cast<size_t>(seq_len) * static_cast<size_t>(model.linear_all_dim_) * sizeof(bf16));
-                        }
                         model.run_linear_delta_prefill_gpu_batched(ctx, layer, cache,
-                                                             buf.linear_all, buf.attn_out, seq_len);
+                                                                   *fused, buf.attn_out, seq_len, captured.valid());
                     });
                 }
             } else {
@@ -214,8 +215,9 @@ struct HybridLayerExecutor {
             Tensor* q_for_attn = &buf.q;
             Tensor* k_for_attn = &buf.k;
             Tensor* v_for_attn = &buf.v;
+            const bool verify = !decode && model.dflash2_capture_.linear_inputs_dev && model.cfg_.attn_output_gate;
 
-            if (decode) {
+            if (decode || verify) {
                 time_stage(ProfileStage::FullQkvProj, [&] {
                     projection.template Forward<HybridProjectionSlot::FullQkv>(ctx, layer, buf.normed, buf.full_qkv, seq_len);
                 });
@@ -255,7 +257,7 @@ struct HybridLayerExecutor {
             }
 
             time_stage(ProfileStage::QkNormRope, [&] {
-                if (decode) {
+                if (decode || verify) {
                     if (model.cfg_.attn_output_gate) {
                         ops::decode_prepare_qgkv_packed_partial(ctx, q_gate_decode_view, *k_for_attn, *v_for_attn,
                                                                 buf.q, buf.z,
@@ -269,7 +271,8 @@ struct HybridLayerExecutor {
                                                                 execution.mropePromptLength, execution.mropeTextPositionDelta,
                                                                 model.cfg_.rope.mrope_section[0],
                                                                 model.cfg_.rope.mrope_section[1],
-                                                                model.cfg_.rope.mrope_section[2]);
+                                                                model.cfg_.rope.mrope_section[2], nullptr, nullptr,
+                                                                seq_len, model.full_fused_qkv_dim_);
                     } else {
                         ops::decode_prepare_qkv_partial(ctx, *q_for_attn, *k_for_attn, *v_for_attn,
                                                         *layer.q_norm_weight, *layer.k_norm_weight,
@@ -314,7 +317,7 @@ struct HybridLayerExecutor {
             }
 
             time_stage(ProfileStage::KvCache, [&] {
-                if (seq_len > 1) {
+                if (seq_len > 1 && !verify) {
                     ops::copy_to_cache(ctx, *k_for_attn, cache.k, seq_len, start_pos,
                                        model.full_kv_heads_, model.full_head_dim_, execution.cacheCapacity);
                     ops::copy_to_cache(ctx, *v_for_attn, cache.v, seq_len, start_pos,
@@ -327,6 +330,17 @@ struct HybridLayerExecutor {
                     ops::attention_decode(ctx, *q_for_attn, cache.k, cache.v, buf.attn_out, buf.decode_scores,
                                           model.full_q_heads_, model.full_kv_heads_, model.full_head_dim_, cached_len,
                                           &buf.decode_attn_partials);
+                } else if (verify) {
+                    // Decode switches reduction trees for long contexts. Each
+                    // causal row must see its own length, including at the boundary.
+                    for (int r = 0; r < seq_len; ++r) {
+                        const int width = model.full_q_dim_;
+                        auto q = Tensor::view(ctx, buf.q.template data_as<bf16>() + r*width, {1, width});
+                        auto out = Tensor::view(ctx, buf.attn_out.template data_as<bf16>() + r*width, {1, width});
+                        ops::attention_decode(ctx, q, cache.k, cache.v, out, buf.decode_scores,
+                            model.full_q_heads_, model.full_kv_heads_, model.full_head_dim_, start_pos + r + 1,
+                            &buf.decode_attn_partials);
+                    }
                 } else if (start_pos == 0) {
                     ops::attention_prefill(ctx, buf.q, buf.k, buf.v, buf.attn_out, buf.scores,
                                            seq_len, model.full_q_heads_, model.full_kv_heads_, model.full_head_dim_);

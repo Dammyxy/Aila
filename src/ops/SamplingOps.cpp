@@ -63,7 +63,7 @@ struct HostSamplingWorkspace {
 
 template <typename LogitGetter>
 int sample_topk_topp(HostSamplingWorkspace& workspace, int vocab_size, int top_k, float top_p, LogitGetter get_logit,
-                    std::mt19937& rng = sampling_rng()) {
+                    std::mt19937& rng = sampling_rng(), int32_t* ids = nullptr, float* probabilities = nullptr) {
     if (vocab_size <= 0) return 0;
 
     int k = top_k;
@@ -105,6 +105,11 @@ int sample_topk_topp(HostSamplingWorkspace& workspace, int vocab_size, int top_k
             sum += p;
         }
         if (sum <= 0.0f || !std::isfinite(sum)) {
+            if (ids) {
+                std::copy_n(sorted_ids, k, ids);
+                std::fill_n(probabilities, k, 0.0f);
+                probabilities[0] = 1.0f;
+            }
             return sorted_ids[0];
         }
         for (int i = 0; i < k; ++i) {
@@ -136,6 +141,11 @@ int sample_topk_topp(HostSamplingWorkspace& workspace, int vocab_size, int top_k
             }
         }
 
+        if (ids) {
+            std::copy_n(sorted_ids, k, ids);
+            std::copy_n(probs, keep, probabilities);
+            std::fill(probabilities + keep, probabilities + k, 0.0f);
+        }
         std::uniform_real_distribution<float> dist(0.0f, 1.0f);
         float r = dist(rng);
 
@@ -318,20 +328,19 @@ int topk_sample(Context& ctx, Tensor& logits, int vocab_size,
 // Repetition / Presence / Frequency Penalty (CPU Side)
 // ============================================================
 
-void apply_penalties(float* logits_f, int vocab_size,
-                     const std::vector<int>& generated_ids,
-                     float repetition_penalty,
-                     float presence_penalty,
-                     float frequency_penalty) {
-
-    if (generated_ids.empty()) return;
+static void apply_history_penalties(float* logits_f, int vocab_size,
+                                    const std::vector<int>& generated_ids,
+                                    const std::vector<int>& accepted,
+                                    float repetition_penalty, float presence_penalty,
+                                    float frequency_penalty) {
+    if (generated_ids.empty() && accepted.empty()) return;
     if (repetition_penalty == 1.0f && presence_penalty == 0.0f && frequency_penalty == 0.0f) return;
 
     // Count token frequencies
     std::unordered_map<int, int> freq_map;
-    for (int id : generated_ids) {
-        if (id >= 0 && id < vocab_size) {
-            freq_map[id]++;
+    for (const auto* part : {&generated_ids, &accepted}) {
+        for (int id : *part) {
+            if (id >= 0 && id < vocab_size) ++freq_map[id];
         }
     }
 
@@ -353,6 +362,34 @@ void apply_penalties(float* logits_f, int vocab_size,
     }
 }
 
+void apply_penalties(float* logits_f, int vocab_size, const std::vector<int>& generated_ids,
+                     float repetition_penalty, float presence_penalty, float frequency_penalty) {
+    apply_history_penalties(logits_f, vocab_size, generated_ids, {}, repetition_penalty,
+                            presence_penalty, frequency_penalty);
+}
+
+int sample_penalized_row(Context& ctx, const bf16* device_row, int vocab_size,
+                         const GenerationConfig& config, const std::vector<int>& generated,
+                         const std::vector<int>& accepted, std::mt19937& rng,
+                         const std::vector<int>* banned, int32_t* ids, float* probabilities) {
+    auto& ws = ctx.workspace<HostSamplingWorkspace>();
+    bf16* host = ws.ensure_bf16(ctx, static_cast<size_t>(vocab_size));
+    ctx.memcpy_d2h(host, device_row, vocab_size * sizeof(bf16));
+    auto& values = ws.penalized_logits;
+    values.resize(static_cast<size_t>(vocab_size));
+    for (int i = 0; i < vocab_size; ++i) values[i] = static_cast<float>(host[i]);
+    apply_history_penalties(values.data(), vocab_size, generated, accepted,
+                            config.repetition_penalty, config.presence_penalty, config.frequency_penalty);
+    if (banned) {
+        for (int id : *banned) {
+            if (id >= 0 && id < vocab_size) values[id] = -1.0e30f;
+        }
+    }
+    const float inv = 1.0f / std::max(config.temperature, 1e-6f);
+    return sample_topk_topp(ws, vocab_size, config.top_k, config.top_p,
+        [&](int i) { return values[i] * inv; }, rng, ids, probabilities);
+}
+
 // ============================================================
 // Unified Sampling with Penalties
 // ============================================================
@@ -371,6 +408,10 @@ int sample_with_config(Context& ctx, Tensor& logits, int vocab_size,
     const bool has_banned = banned_ids != nullptr && !banned_ids->empty();
     if (!gen_config.do_sample && !has_banned) {
         return argmax(ctx, logits, vocab_size);
+    }
+    if (gen_config.do_sample && gen_config.has_penalties()) {
+        return sample_penalized_row(ctx, logits.data_as<bf16>(), vocab_size, gen_config,
+                                    generated_ids, {}, rng, banned_ids, nullptr, nullptr);
     }
 
     float inv_temperature = 1.0f / std::max(gen_config.temperature, 1e-6f);
@@ -402,33 +443,8 @@ int sample_with_config(Context& ctx, Tensor& logits, int vocab_size,
         return best_id;
     }
 
-    if (!gen_config.has_penalties()) {
-        return sample_topk_topp(host_ws, vocab_size, top_k, gen_config.top_p,
-            [&](int i) { return static_cast<float>(host_logits_bf16[i]) * inv_temperature; }, rng);
-    }
-
-    // Generic path: penalties on CPU float logits
-    auto& logits_f = host_ws.penalized_logits;
-    logits_f.resize(static_cast<size_t>(vocab_size));
-    for (int i = 0; i < vocab_size; i++) {
-        logits_f[i] = static_cast<float>(host_logits_bf16[i]);
-    }
-    apply_penalties(logits_f.data(), vocab_size, generated_ids,
-                    gen_config.repetition_penalty,
-                    gen_config.presence_penalty,
-                    gen_config.frequency_penalty);
-    if (has_banned) {
-        for (int id : *banned_ids) {
-            if (id >= 0 && id < vocab_size) {
-                logits_f[id] = -1.0e30f;
-            }
-        }
-    }
-    for (int i = 0; i < vocab_size; ++i) {
-        logits_f[i] *= inv_temperature;
-    }
     return sample_topk_topp(host_ws, vocab_size, top_k, gen_config.top_p,
-        [&](int i) { return logits_f[i]; }, rng);
+        [&](int i) { return static_cast<float>(host_logits_bf16[i]) * inv_temperature; }, rng);
 }
 
 void mask_banned_logits_bf16(Context& ctx, Tensor& logits, int rows,
@@ -450,7 +466,7 @@ void mask_banned_logits_bf16(Context& ctx, Tensor& logits, int rows,
     }
 }
 
-bool can_use_device_sampling(int vocab_size, const GenerationConfig& gen_config) {
+bool can_use_dflash2_sampling(int vocab_size, const GenerationConfig& gen_config, bool supports_penalties) {
     if (!gen_config.do_sample) {
         return false;
     }
@@ -466,12 +482,16 @@ bool can_use_device_sampling(int vocab_size, const GenerationConfig& gen_config)
         top_k = vocab_size;
     }
 
-    return !gen_config.has_penalties() &&
+    return (supports_penalties || !gen_config.has_penalties()) &&
            top_k > 0 &&
            top_k <= kDeviceSampleFastMaxTopK &&
            gen_config.temperature > 0.0f &&
            gen_config.top_p > 0.0f &&
            vocab_size > 0;
+}
+
+bool can_use_device_sampling(int vocab_size, const GenerationConfig& gen_config) {
+    return can_use_dflash2_sampling(vocab_size, gen_config, false);
 }
 
 void sample_with_config_device(Context& ctx, Tensor& logits, int vocab_size,

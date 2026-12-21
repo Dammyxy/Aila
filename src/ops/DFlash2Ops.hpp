@@ -126,7 +126,8 @@ void dflash2_row_topk_bf16(
 //   cand_ids_host: [slots, k] int32
 //   unary_vals_host: [slots, k] float32
 //   pred_codebook_host, succ_codebook_host: [vocab_size, rank] bf16
-//   Returns `slots` selected token IDs matching sglang/speculators greedy lattice walk.
+//   Returns `slots` selected token IDs. The default matches the reference
+//   greedy walk. Optional calibration reduces the first two edge weights.
 void dflash2_selector_greedy_host(
     const bf16* proj_h_host,
     const int32_t* cand_ids_host,
@@ -140,7 +141,8 @@ void dflash2_selector_greedy_host(
     int anchor_token_id,
     int32_t* out_tokens_host,
     float* out_margins_host = nullptr,
-    const std::vector<int>* banned_tokens = nullptr);
+    const std::vector<int>* banned_tokens = nullptr,
+    bool calibrate_greedy = false);
 
 // Single-request sampling CandidateSelector walk on CPU (using host/mmap BF16 codebooks).
 // Builds exact normalized draft distribution q_e over the top-K candidates using post-selector scores,
@@ -181,7 +183,8 @@ void dflash2_selector_greedy_device(
     int rank,
     int vocab_size,
     int anchor_token_id,
-    int32_t* out_tokens_dev);
+    int32_t* out_tokens_dev,
+    bool calibrate_greedy = false);
 
 
 // Copy one captured target layer hidden state [rows, hidden_size] bf16 into

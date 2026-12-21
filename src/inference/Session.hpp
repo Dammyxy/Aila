@@ -140,6 +140,7 @@ public:
     // alone are insufficient. The key remains stable for this backend's life.
     virtual const void* DecodeBatchKey() const noexcept { return nullptr; }
     virtual bool SupportsDecodeWindow() const noexcept { return false; }
+    virtual bool SupportsPenalizedWindow() const noexcept { return false; }
     virtual int MaxDecodeWindowWidth() const noexcept { return SupportsDecodeWindow() ? 4 : 1; }
     virtual std::optional<DecodeWindowResult> ForwardWindow(int pendingToken,
         const DecodeWindowSelector& acceptFirst, int maxWidth = 0,
@@ -229,6 +230,7 @@ public:
     const void* DecodeBatchKey() const noexcept { return backend->DecodeBatchKey(); }
     bool Busy() const noexcept { return busy.load(); }
     bool SupportsDecodeWindow() const noexcept { return backend->SupportsDecodeWindow(); }
+    bool SupportsPenalizedWindow() const noexcept { return backend->SupportsPenalizedWindow(); }
     bool SupportsPipelinePingPong() const noexcept { return backend->SupportsPipelinePingPong(); }
     bool SupportsPipelineSpecPingPong() const noexcept { return backend->SupportsPipelineSpecPingPong(); }
     bool IsSpecWindowValid() const noexcept { return backend->IsSpecWindowValid(); }

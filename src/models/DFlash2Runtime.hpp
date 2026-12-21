@@ -13,8 +13,12 @@
 
 namespace aila {
 
+class Q35Mtp;
+
 struct DFlash2Stats {
     uint64_t verify_steps = 0;
+    uint64_t plain_steps = 0, copy_steps = 0, copy_accepted = 0, mtp_steps = 0;
+    double plain_ms = 0;
     uint64_t total_emitted = 0;          // includes bonus token each step
     uint64_t total_accepted_draft = 0;   // accepted draft tokens (excluding bonus)
     std::vector<uint64_t> pos_accepts;   // [block_size - 1], count of steps accepting slot j
@@ -28,6 +32,8 @@ struct DFlash2Stats {
     double ctx_append_ms = 0.0;
 
     void Reset(int num_proposals = 0) {
+        plain_steps = copy_steps = copy_accepted = mtp_steps = 0;
+        plain_ms = 0;
         verify_steps = 0;
         total_emitted = 0;
         total_accepted_draft = 0;
@@ -106,17 +112,17 @@ public:
                       const DFlash2LoadOptions& options = {},
                       std::string* error_message = nullptr);
 
-    bool IsReady() const noexcept { return draft_.IsLoaded(); }
-    const DFlash2Config& Config() const noexcept { return draft_.Config(); }
-    const DFlash2DraftModel& Draft() const noexcept { return draft_; }
+    bool IsReady() const noexcept { return mtp_ || draft_.IsLoaded(); }
+    bool IsQ35Mtp() const noexcept { return mtp_ != nullptr; }
+    const std::vector<bf16>& CheckedQ35Logits() const noexcept { return checked_logits_; }
+    const DFlash2Config& Config() const noexcept { return mtp_ ? mtp_config_ : draft_.Config(); }
     DFlash2Stats& Stats() noexcept { return stats_; }
     const DFlash2Stats& Stats() const noexcept { return stats_; }
-    void ResetStats() { stats_.Reset(draft_.Config().num_proposals()); }
+    void ResetStats() { stats_.Reset(Config().num_proposals()); }
     size_t RuntimeDeviceBytes() const noexcept { return runtime_device_bytes_; }
+    bool DraftOnTailStage() const noexcept { return ctx_ != head_ctx_; }
 
-    std::unique_ptr<DFlash2DraftModel::State> CreateState(Context& ctx, int max_seq_len) const {
-        return draft_.CreateState(ctx_ ? *ctx_ : ctx, max_seq_len);
-    }
+    std::unique_ptr<DFlash2DraftModel::State> CreateState(Context& ctx, int max_seq_len) const;
     void SyncDraftQueue() {
         if (ctx_ && head_ctx_ && ctx_ != head_ctx_) {
             ctx_->synchronize();
@@ -129,7 +135,8 @@ public:
                           Qwen35HybridBackend::Session& session,
                           DFlash2DraftModel::State& state,
                           const std::vector<int32_t>& prompt_tokens,
-                          const DFlash2DraftSamplingParams* sampling = nullptr);
+                          const DFlash2DraftSamplingParams* sampling = nullptr,
+                          int snapshot_after = 0, int staging_capacity = 0);
 
     DFlash2StepResult StepQwen35(Context& ctx,
                                  Qwen35HybridBackend& target,
@@ -182,7 +189,7 @@ public:
     void EndAuxCapture(Qwen4ExpBnb4Backend& target) noexcept;
     void BeginAuxCapture(Context& ctx, Qwen35HybridBackend& target, int count);
     void EndAuxCapture(Qwen35HybridBackend& target) noexcept;
-    void CommitAuxCapture(Context& ctx, DFlash2DraftModel::State& state, int start_pos, int count);
+    void CommitAuxCapture(Context& ctx, DFlash2DraftModel::State& state, int start_pos, int count, const int32_t* ids);
     void SyncPendingL0();
     void SaveSnapshot(Context& ctx, DFlash2DraftModel::State& state);
     bool RestoreSnapshot(Context& ctx, DFlash2DraftModel::State& state, int target_len, bool was_valid);
@@ -274,6 +281,12 @@ private:
     Qwen4ExpBnb4Backend* q4_head_target_ = nullptr;
     Qwen4ExpBnb4Backend* q4_draft_target_ = nullptr;
     DFlash2DraftModel draft_;
+    std::unique_ptr<Q35Mtp> mtp_;
+    DFlash2Config mtp_config_;
+    std::vector<bf16> checked_logits_;
+    bool adaptive_ = false, copy_draft_ = false, check_taps_ = false;
+    void CommitQ35Context(DFlash2DraftModel::State& state, bf16* taps, const int32_t* ids,
+                          int pos, int rows, bool anchor_cached = false);
     DFlash2Stats stats_;
     size_t runtime_device_bytes_ = 0;
 
