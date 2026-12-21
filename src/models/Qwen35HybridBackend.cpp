@@ -948,6 +948,9 @@ bool Qwen35HybridBackend::load(Context& ctx,
     for (auto& bg : batchDecodeGraphs_) bg.reset();
     defaultSession_.reset();
     buf_.decode_graph_workspace.reset();
+    if (!pp_peers_.empty()) {
+        stage_cfg_ = PipelineStageConfig{};
+    }
     pp_transport_.reset();
     pp_peers_.clear();
     ReleaseHostResources();
@@ -2005,6 +2008,7 @@ bool Qwen35HybridBackend::load(Context& ctx,
                           pcfg.vram_share_divisor);
             if (!peer.backend->load(*peer.ctx, peer.weights, spec, max_seq_len, error_message)) {
                 pp_peers_.clear();
+                stage_cfg_ = PipelineStageConfig{};
                 return false;
             }
             pp_peers_.push_back(std::move(peer));
@@ -3930,7 +3934,10 @@ Tensor& Qwen35HybridBackend::ForwardPrefillPipelined(
         co.defer_decode_trim = is_final_chunk ? options.defer_decode_trim : true;
         co.snapshot_policy = is_final_chunk ? options.snapshot_policy : SnapshotPolicy::None;
         co.checkpoint_after = 0;
-        co.capture_snapshot = false;
+        co.capture_snapshot = is_final_chunk
+            ? (options.capture_snapshot ||
+               (options.snapshot_policy == SnapshotPolicy::ReusablePrefix && count > 1))
+            : false;
         return co;
     };
 
@@ -4133,7 +4140,7 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
     const int cached_len = start_pos + seq_len;
 
     // PP double-buffered micro-chunk prefill pipelining on the head stage.
-    if (run_pp_relay && is_pipeline_head() && lastTokenOnly && !options.capture_snapshot) {
+    if (run_pp_relay && is_pipeline_head() && lastTokenOnly) {
         int micro_chunk = aila::env::read_int_raw("AILA_PP_PREFILL_MICRO_CHUNK", -1);
         if (micro_chunk < 0) {
             micro_chunk = (hidden_size_ >= 4096) ? 256 : 512;
@@ -4535,7 +4542,7 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
                     }
                     ForwardLmHead(ctx, buf_.normed, buf_.logits, seq_len);
                 } else {
-                    bf16* last_token_ptr = static_cast<bf16*>(buf_.normed.data()) + (seq_len - 1) * hidden_size_;
+                    bf16* last_token_ptr = static_cast<bf16*>(buf_.normed.data()) + static_cast<size_t>(seq_len - 1) * static_cast<size_t>(hidden_size_);
                     Tensor last_hidden = Tensor::view(ctx, last_token_ptr, {1, (int64_t)hidden_size_});
                     ForwardLmHead(ctx, last_hidden, buf_.logits, 1);
                 }

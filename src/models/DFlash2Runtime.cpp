@@ -2893,38 +2893,48 @@ void DFlash2Runtime::EndAuxCapture(Qwen4ExpBnb4Backend& target) noexcept {
 
 void DFlash2Runtime::BeginAuxCapture(Context& ctx, Qwen35HybridBackend& /*target*/, int count) {
     if (!IsReady() || count <= 0) return;
+    SyncPendingL0();
     Context& dctx = ctx_ ? *ctx_ : ctx;
     const auto& cfg = draft_.Config();
+    const int sw_cap = (cfg.sliding_window > 0) ? (cfg.sliding_window + cfg.block_size) : count;
+    const int capture_rows = std::min(count, sw_cap);
+    const int capture_off = count - capture_rows;
     bf16* dst = aux_capture_buf_.data_as<bf16>();
     int cap = std::max(kPrefillChunkCap, cfg.block_size);
-    if (count > cap) {
-        aux_capture_tmp_ = Tensor::allocate(dctx, {count, cfg.num_taps() * cfg.hidden_size}, aila::DType::bf16);
+    if (capture_rows > cap) {
+        aux_capture_tmp_ = Tensor::allocate(dctx, {capture_rows, cfg.num_taps() * cfg.hidden_size}, aila::DType::bf16);
         dst = aux_capture_tmp_.data_as<bf16>();
-        cap = count;
+        cap = capture_rows;
     } else {
         aux_capture_tmp_ = Tensor{};
     }
     aux_capture_active_rows_ = count;
-    aux_capture_row_offset_ = 0;
+    aux_capture_row_offset_ = capture_off;
     for (auto& st : q35_stages_) {
         if (st->is_last_stage) {
             st->backend->dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
             st->backend->dflash2_capture_.aux_hidden_concat_dev = dst;
             st->backend->dflash2_capture_.aux_max_rows = cap;
-            st->backend->dflash2_capture_.aux_row_offset = 0;
+            st->backend->dflash2_capture_.aux_row_offset = capture_off;
         } else if (!st->stage_tap_layer_indices.empty()) {
             const int nt = static_cast<int>(st->stage_tap_layer_indices.size());
             bf16* st_dst = st->stage_aux_buf.data_as<bf16>();
-            if (count > st->stage_aux_buf.shape(0)) {
-                st->stage_aux_tmp = Tensor::allocate(*st->ctx, {count, nt * cfg.hidden_size}, aila::DType::bf16);
+            if (capture_rows > st->stage_aux_buf.shape(0)) {
+                if (st->stage_aux_tmp.valid()) {
+                    st->ctx->synchronize();
+                }
+                st->stage_aux_tmp = Tensor::allocate(*st->ctx, {capture_rows, nt * cfg.hidden_size}, aila::DType::bf16);
                 st_dst = st->stage_aux_tmp.data_as<bf16>();
             } else {
-                st->stage_aux_tmp = Tensor{};
+                if (st->stage_aux_tmp.valid()) {
+                    st->ctx->synchronize();
+                    st->stage_aux_tmp = Tensor{};
+                }
             }
             st->backend->dflash2_capture_.capture_layer_indices = &st->stage_tap_layer_indices;
             st->backend->dflash2_capture_.aux_hidden_concat_dev = st_dst;
             st->backend->dflash2_capture_.aux_max_rows = cap;
-            st->backend->dflash2_capture_.aux_row_offset = 0;
+            st->backend->dflash2_capture_.aux_row_offset = capture_off;
         } else {
             st->backend->dflash2_capture_ = {};
         }
@@ -2966,7 +2976,10 @@ void DFlash2Runtime::CommitAuxCapture(Context& ctx, DFlash2DraftModel::State& st
         st->stage_aux_tmp = Tensor{};
     }
     for (auto& st : q35_stages_) {
-        st->stage_aux_tmp = Tensor{};
+        if (st->stage_aux_tmp.valid()) {
+            st->ctx->synchronize();
+            st->stage_aux_tmp = Tensor{};
+        }
     }
     stats_.prefill_ctx_ms += elapsed_ms(tc0, Clock::now());
     aux_capture_active_rows_ = 0;
