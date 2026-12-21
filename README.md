@@ -19,11 +19,12 @@
 ## ✨ Highlights
 
 - **⚡ Aurex ESIMD XMX & Native Level Zero Engine** — Zero-spill (`0 B` scratch spill) ESIMD XMX (`dpasw`) GEMM/SwiGLU, fused NF4/W8A16 decode GEMV, ESIMD XMX QSA/GDN prefill scans, and single-submit native Level Zero Regular Command List Decode Graphs (`Qwen3`, `Qwen3.5`, `Qwen4Exp`).
-- **🧠 MoE Hybrid at 262K Context (`Qwen4-35B-A3B` & `Qwen3.8-Flash-Next`)** — 2-tier GPU `AdaptiveCache` + large-page `HostArena` heterogeneous CPU/GPU execution, automatic INT8 KV quantization (`--kv-type auto` past 64K) with QSA KV streaming, lossless speculative Multi-Token Prediction (`--mtp`, greedy & `--sample` rejection sampling), optional PLE N-gram host-RAM offload (`--ple-host-ram`), and low-thermal CPU thread/spin defaults (`--cpu-threads`, default `clamp(cores/2, 1, 8)`, `500 µs` spin).
+- **🧠 MoE Hybrid at 262K Context (`Qwen4-35B-A3B` & `Qwen3.8-Flash-Next`)** — 2-tier GPU `AdaptiveCache` + large-page `HostArena` heterogeneous CPU/GPU execution, automatic INT8 KV quantization (`--kv-type auto` past 64K) with QSA KV streaming, lossless speculative Multi-Token Prediction (`--mtp`, greedy & `--sample` rejection sampling), optional PLE N-gram host-RAM offload (`--ple-host-ram`, shared across DP/PD workers on Windows via `AILA_Q4E_PLE_SHM=1`), and low-thermal CPU thread/spin defaults (`--cpu-threads`, default `clamp(cores/2, 1, 8)`, `500 µs` spin).
 - **🚀 DFlash 2 Block-Parallel Speculative Decoding (`--dflash2-model`)** — Opt-in external 5-layer parallel block drafter for `Qwen4-35B-A3B` (`B=8`) and `Qwen3.5` (`B=16`) across CLI & `AilaServer`. Supports both **greedy** and **lossless speculative rejection sampling** (`temperature > 0`, `top_p`, `top_k <= 64`), multi-turn snapshot/rollback (`SaveSnapshot`/`RestoreSnapshot`) & idle host suspend/resume (`262K` context L0 parity), online `Q2/nf4` quantization by default (`151.4 MB` VRAM + host-mmap codebooks), a monolithic native Level Zero Draft+LM+TopK+Selector graph, single-pass 7/8-row ESIMD W8A16 LM Head, zero-barrier subgroup-16 Split-K FlashDecoding block attention, residency-aware adaptive 2/3/4-row verify chunking, and strict mutual exclusion with built-in MTP (`MTP=0.0 MB`), reaching **`126.9 tok/s` (`1.82–1.90×`)** on `Qwen4-35B-A3B`.
 - **🌐 Unified Console WebUI & Obsidian Monochrome TUI (`AilaServer`)** — Isolated C++17 Drogon server (Windows named pipes & Linux POSIX pipes) powering `/v1/chat/completions` (SSE streaming, reasoning budget, cross-turn `tool_call_id` reuse, LCP prefix caching & snapshot preservation on cancel, up to **16 vision images**, continuous batching), `/v1/audio/*`, and `/v1/vision/detections`. Includes the redesigned **Unified Console WebUI** (Chat with `>10K` incremental Markdown streaming and pure-decode `tok/s`, live Monitor with `GET /api/telemetry` 1 Hz DXGI/PDH telemetry & MoE residency honeycomb, Media Lab, Config, Logs) plus the interactive **Obsidian Monochrome TUI** (`--tui` / `AilaServer top`, `--tui-seam block|smooth|tri`).
 - **🐧 Native Linux Intel Arc Support** — Linux x64 support for `Qwen4Exp` (`262K` INT8 KV, DFlash 2) and native `AilaServer` / `AilaWorker`, plus batched `process_madvise` PLE page prefetching (`AILA_Q4E_PLE_PREFETCH=1`).
 - **🎙️ Full Multimodal Suite** — Qwen4 / Qwen3.8 / Qwen3.5 Vision, Qwen3-ASR (offline + streaming), Qwen3-ForcedAligner, Qwen3-TTS (ICL & x-vector zero-shot voice cloning, CustomVoice, VoiceDesign, 24 kHz streaming PCM, RTF `0.89`), DiffusionGemma-26B-A4B block diffusion, and NMS-free YOLO26 detection.
+- **🖥️ Multi-GPU Serving (`PP` / `DP` / `PD`)** — Three zero-P2P multi-GPU modes on `AilaServer` for dual Intel Arc A770 (DG2, validated with thanks to **`大地女神`** for providing the dual-A770 test host): Pipeline Parallelism (`--pp-devices`, `qwen4exp_nf4`, auto VRAM-weighted split on heterogeneous DG2) for single-stream speed & 512K VRAM pooling, Data Parallelism (`--dp-devices`) for concurrent throughput scaling, and Prefill-Decode Disaggregation (`--pd-prefill-devices` / `--pd-decode-devices`) over OS named shared memory for tail-latency SLA isolation, with complex topology guards and Windows shared-memory `--ple-host-ram` deduplication — see [docs/multi-gpu.md](docs/multi-gpu.md).
 - **🔌 Stable Isolated C API** — Split-layout `AilaShared.dll` & `AilaInference.dll` host proxies with zero oneAPI imports for Python, C#, Rust, Go, and ComfyUI embedding — see [docs/C_API.md](docs/C_API.md).
 
 ---
@@ -76,7 +77,7 @@
 
 | Engine | Backend | Model | Prefill | Decode |
 |--------|---------|-------|--------:|-------:|
-| **Aila v0.4.1** | **Aurex ESIMD XMX + Native L0 Graph** | **Qwen3.5-4B BNB NF4 (Vision)** | **2,888 tok/s** | **66.7 tok/s** |
+| **Aila v0.4.2** | **Aurex ESIMD XMX + Native L0 Graph** | **Qwen3.5-4B BNB NF4 (Vision)** | **2,888 tok/s** | **66.7 tok/s** |
 | Aila v0.1.3 | SYCL + oneDNN (legacy) | Qwen3.5-4B BNB NF4 (Vision) | 1,649 tok/s | 58.0 tok/s |
 | llama.cpp b8996 | SYCL | Qwen3.5-4B Q4_K_XL | 1,290 tok/s | 28.0 tok/s |
 | llama.cpp b8996 | Vulkan | Qwen3.5-4B Q4_K_XL | 700 tok/s | 60.0 tok/s |
@@ -99,6 +100,25 @@
 |--------|-------|----:|-------|
 | **Aila** | Qwen3-TTS-12Hz-0.6B-Base | **0.89** | Native SG=16 BF16 GEMV (9× faster than baseline `8.08`, faster than real-time) |
 
+### Multi-GPU Benchmarks (Dual Intel Arc A770 16 GB, Windows 11, `Qwen4-35B-A3B BNB NF4`)
+
+Measured on dual **Intel Arc A770 16 GB** (Windows 11 LTSC, 64 GB RAM, driver `32.0.101.9261`, oneAPI 2026.2, `--kv-type int8 --ple-host-ram --context 262144 --reuse-sessions 1`, Warmup ON). Special thanks to **`大地女神`** for providing the dual-A770 test host. See [docs/multi-gpu.md](docs/multi-gpu.md) for full topology guards and stress-test details.
+
+#### Mode Comparison (`PP=2` vs `DP=2` vs `PD 1P1D`)
+
+| Mode | Best For | Throughput Highlights | Mixed Burst SLA (`2` active streams + `4.3K`/`8.7K` cold prefill) | Startup / Peak RAM (`SHM PLE`) |
+|------|----------|-----------------------|----------------------------------------------------------------------|----------------------------------|
+| **PP=2** (`--pp-devices 0,1`) | Single-stream speed & 512K VRAM pooling | `c=1` `--no-mtp` `86.0` / MTP **`112–124.6`** / DFlash 2 **`183.0 tok/s`** (`pp512`); `c=4` Ping-Pong **`253.6 tok/s`**; `c=8` **`314.4 tok/s`** | TPOT P99 `268.2 ms`, avg `23.5 tok/s` | `40.0 s` / `10.0 GiB` |
+| **DP=2** (`--dp-devices 0,1`) | Balanced concurrency & 2× prefix cache | `c=2` **`103.7`** / `c=4` **`138.8`** / `c=8` **`215.7 tok/s`** (`263.9` pure decode); MTP `c=2` **`142.1–143.7 tok/s`** | TPOT P99 `253.4 ms`, avg `26.0 tok/s` | `53.6 s` / **`23.3 GiB`** (`46.4 GiB` pre-SHM) |
+| **PD 1P1D** (`--pd-prefill-devices 0 --pd-decode-devices 1`) | Mixed long prefill + low-latency streaming | `104.7K` `1,895.1` pp / `49.5` tg_net; warm D-cache bypass **`-80.8%` to `-94.3%`** TTFT | **TPOT P99 `63.7 ms`** (`4×` better), avg **`52.5 tok/s`**; 45K heavy burst P99 **`47.6 ms`** (DP `3,047.7 ms`) | **`52.1 s`** / **`22.3 GiB`** (`56.0 GiB` pre-SHM, **`-60%`**) |
+
+#### Long-Context Scaling (`PP=2`, 512K QSA-V2, Full GPU-Resident INT8 KV)
+
+| Context | `--no-mtp` Prefill / Decode | `--dflash2-model` Prefill / Decode | Notes |
+|---------|----------------------------:|-----------------------------------:|-------|
+| **256K (`262,144`)** | `3,682.4` / `75.6 tok/s` (`71.2 s`) | `3,686.5` / `73.1 tok/s` (`71.1 s`) | `EAL=5.120`, zero cold experts |
+| **480K (`491,520`)** | `3,153.6` / `70.7 tok/s` (`155.9 s`) | `3,155.5` / **`98.5 tok/s`** (`155.8 s`) | `+73.7%` vs pre-QSA-V2 baseline (`56.7 tok/s`) |
+
 ---
 
 ## 🔧 Requirements & Aurex Compatibility
@@ -115,11 +135,11 @@
 ## 📥 Installation & Split Runtime Layout
 
 1. Install the latest **Intel Arc Graphics Driver**.
-2. Download and extract `Aila-v0.4.1-win64.zip` from [GitHub Releases](https://github.com/Blackwood416/Aila/releases) (or build from source on Linux — see [docs/Linux-A770.md](docs/Linux-A770.md) & [docs/Linux-chat-server.md](docs/Linux-chat-server.md)).
+2. Download and extract `Aila-v0.4.2-win64.zip` from [GitHub Releases](https://github.com/Blackwood416/Aila/releases) (or build from source on Linux — see [docs/Linux-A770.md](docs/Linux-A770.md)).
 3. Place your model directories under `./models/` (or pass an absolute path).
 
 ```text
-Aila-v0.4.1-win64/
+Aila-v0.4.2-win64/
 ├── AilaServer.exe              # Pure MSVC C++17 HTTP/SSE server (zero oneAPI imports)
 ├── AilaShared.dll              # Legacy C ABI host proxy
 ├── AilaInference.dll           # Async C ABI host proxy
@@ -180,9 +200,9 @@ Open `http://127.0.0.1:8080/` for the built-in **Chat**, **Monitor** (live telem
 
 # ASR transcription / Forced alignment / YOLO26 detection / Zero-shot ICL TTS voice cloning
 .\aila_runtime\Aila.exe -m .\models\Qwen3-ASR-1.7B-BNB-NF4 --transcribe input.wav
-.\aila_runtime\Aila.exe -m .\models\Qwen3-ForcedAligner-0.6B-BNB-NF4 --align-text "你好世界" --align-audio input.wav --align-lang Chinese
+.\aila_runtime\Aila.exe -m .\models\Qwen3-ForcedAligner-0.6B-BNB-NF4 --align-text "Hello world" --align-audio input.wav --align-lang English
 .\aila_runtime\Aila.exe -m .\models\yolo26\aila\n --detect image.jpg --save-detect result.png
-.\aila_runtime\Aila.exe -m .\models\Qwen3-TTS-12Hz-0.6B-Base --synthesize "你好，世界。" --ref ref.wav --ref-text "参考文本" --output-wav out.wav
+.\aila_runtime\Aila.exe -m .\models\Qwen3-TTS-12Hz-0.6B-Base --synthesize "Hello, world." --ref ref.wav --ref-text "Reference transcript." --output-wav out.wav
 ```
 
 Key CLI & Server flags (see `--help` and [docs/Environment_Variables.md](docs/Environment_Variables.md) for the full reference):
@@ -192,6 +212,23 @@ Key CLI & Server flags (see `--help` and [docs/Environment_Variables.md](docs/En
 - `--ple-host-ram` / `--no-ple-host-ram` — Offloads the 128 PLE N-gram shards (~11.9 GiB on 35B) into anonymous host RAM (requires `>= 4 GiB` free physical RAM headroom) and unmaps the PLE SafeTensors files.
 - `--cpu-threads N` (`1..18`, default `clamp(cores/2, 1, 8)`) — Bounds `CpuTilePool` threads for cold MoE experts.
 - `--tui`, `--tui-compact`, `--tui-plain`, `--tui-seam block|smooth|tri`, `--tui-refresh-ms N`, `top [URL]`, `--attach URL` — Built-in interactive monochrome terminal monitor (`AilaServer --model ... --tui` or `AilaServer top http://127.0.0.1:8080`; press `s` in TUI to toggle `block` `▟` vs Nerd Powerline `smooth` `` diagonal seam).
+
+### Multi-GPU Serving (`PP` / `DP` / `PD`)
+
+Run dual Intel Arc A770 (DG2) GPUs without P2P using `AilaServer` (special thanks to **`大地女神`** for lending the dual-A770 machine; full guide, topology limits & benchmarks in [docs/multi-gpu.md](docs/multi-gpu.md)):
+
+> **Scope & limits**: Official validation covers dual **DG2 A770 16 GB** (`PP` currently supports `qwen4exp_nf4` only; `3+` cards and heterogeneous DG2 are experimental; Xe2/iGPU/non-Intel and cross-arch PP are rejected by default). On **Windows**, `--ple-host-ram` deduplicates to a single `11.92 GiB` shared arena across DP/PD workers (`AILA_Q4E_PLE_SHM=1`); on **Linux**, `--ple-host-ram` currently allocates per worker. Omit `--pp-split` on heterogeneous DG2 (e.g., A770+A750) for automatic VRAM-weighted splitting.
+
+```powershell
+# Pipeline Parallelism (single-stream speed & 512K VRAM pooling, Qwen4Exp)
+.\AilaServer.exe --worker .\AilaWorker.exe --model D:\models\Qwen4-35B-A3B-BNB-NF4 --pp-devices 0,1 --pp-split 20,20 --kv-type int8 --ple-host-ram --context 262144 --sessions 1
+
+# Data Parallelism (aggregate concurrent throughput)
+.\AilaServer.exe --worker .\AilaWorker.exe --model D:\models\Qwen4-35B-A3B-BNB-NF4 --dp-devices 0,1 --kv-type int8 --ple-host-ram --context 262144 --sessions 2 --decode-batch-size 2
+
+# Prefill-Decode Disaggregation (mixed burst + low-latency streaming decode)
+.\AilaServer.exe --worker .\AilaWorker.exe --model D:\models\Qwen4-35B-A3B-BNB-NF4 --pd-prefill-devices 0 --pd-decode-devices 1 --pd-min-prefill-tokens 256 --kv-type int8 --ple-host-ram --context 262144 --sessions 4 --decode-batch-size 4
+```
 
 ---
 
@@ -242,6 +279,7 @@ Thanks to everyone whose pull requests have been merged into **Aila**:
 | <a href="https://github.com/1830488003"><img src="https://github.com/1830488003.png?size=48" width="36" valign="middle" alt="1830488003" /></a> **[@1830488003](https://github.com/1830488003)** | **2** ([#42](https://github.com/Blackwood416/Aila/pull/42), [#43](https://github.com/Blackwood416/Aila/pull/43), [Aurex#2](https://github.com/Blackwood416/Aurex/pull/2)) | Opt-in `Qwen4Exp` L0 & MTP text decode replay after vision prompts (`AILA_Q4E_VISION_TEXT_REPLAY`, Aurex RoPE delta) and single-stream two-chat prefix retention (`AILA_Q4E_TWO_CHAT_CACHE`) |
 | <a href="https://github.com/domm671"><img src="https://github.com/domm671.png?size=48" width="36" valign="middle" alt="domm671" /></a> **[@domm671](https://github.com/domm671)** | **1** ([#30](https://github.com/Blackwood416/Aila/pull/30)) | Fixed `AilaServer` build failure caused by amalgamated `simdjson` zero-header dependency checking |
 | <a href="https://github.com/yeweimei"><img src="https://github.com/yeweimei.png?size=48" width="36" valign="middle" alt="yeweimei" /></a> **[@yeweimei](https://github.com/yeweimei)** | **1** ([#23](https://github.com/Blackwood416/Aila/pull/23)) | Cross-platform `stb_image` image decoding on non-Windows platforms |
+| <a href="https://github.com/qqjoyko"><img src="https://github.com/qqjoyko.png?size=48" width="36" valign="middle" alt="qqjoyko" /></a> **[@qqjoyko](https://github.com/qqjoyko)** | **1** ([#44](https://github.com/Blackwood416/Aila/pull/44)) | Linux hybrid P/E-core physical topology & `pthread_setaffinity_np` pinning (`CpuTilePool`) and Level Zero Sysman live VRAM budget guard (`zesMemoryGetState`) |
 
 ---
 

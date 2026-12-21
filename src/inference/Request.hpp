@@ -122,6 +122,46 @@ public:
     // True when a decode-batch row can be fed pendingToken: a token is pending
     // and no unpublished decode-window bonus tokens (DFlash2/MTP) are held.
     bool DecodeBatchReady() const noexcept { return decodeBatchReady.load(std::memory_order_acquire); }
+    bool SupportsPipelinePingPong() const noexcept { return session->SupportsPipelinePingPong(); }
+    struct PingPongBatchState {
+        std::vector<std::shared_ptr<RequestState>> requests;
+        std::vector<size_t> activeRowIndices;
+        std::vector<int> tokenIds;
+        std::vector<bool> closeExceedsRemaining;
+        std::vector<bool> suppressToolEos;
+        std::vector<bool> wantSample;
+        std::vector<StepResult> preSteps;
+    };
+    static std::vector<StepResult> StepPipelinePingPongBeat(
+        const std::vector<std::shared_ptr<RequestState>>& stage0Requests,
+        uint32_t stage0Slot,
+        PingPongBatchState& outStage0State,
+        PingPongBatchState* inflightTailState,
+        uint32_t tailSlot);
+    bool SupportsPipelineSpecPingPong() const noexcept { return session->SupportsPipelineSpecPingPong(); }
+    bool SpecWindowEligible(size_t outputSlots) const;
+    struct SpecPingPongInflightState {
+        std::shared_ptr<RequestState> request;
+        int pendingToken = -1;
+        int maxEmitTokens = 0;
+        int totalRemBudget = 0;
+        bool suppressToolEos = false;
+        bool doSample = false;
+    };
+    static std::shared_ptr<void> BeginPipelineSpecPingPong(
+        const std::vector<std::shared_ptr<RequestState>>& requests);
+    static std::vector<StepResult> StepPipelineSpecPingPongBeat(
+        const std::shared_ptr<RequestState>& anchor,
+        void* poolHandle,
+        const std::shared_ptr<RequestState>& stage0Req,
+        size_t stage0OutputSlots,
+        uint32_t stage0Slot,
+        SpecPingPongInflightState& outStage0State,
+        SpecPingPongInflightState* inflightTailState,
+        size_t tailOutputSlots,
+        uint32_t tailSlot,
+        bool tailDraftNext,
+        const std::vector<std::shared_ptr<RequestState>>& preludeDraftReqs);
     RequestSnapshot Snapshot() const;
     RequestProgress Progress() const;
 

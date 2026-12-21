@@ -19,11 +19,12 @@
 ## ✨ 核心特性
 
 - **⚡ Aurex ESIMD XMX 与原生 Level Zero 管线** — 零寄存器溢出（`0 B` spill）的 ESIMD XMX（`dpasw`）GEMM/SwiGLU、融合 NF4/W8A16 解码 GEMV、ESIMD XMX QSA/GDN Prefill 算子，以及单次提交的原生 Level Zero 解码图（覆盖 `Qwen3`、`Qwen3.5` 与 `Qwen4Exp` 全栈）。
-- **🧠 262K 超长上下文 MoE Hybrid（`Qwen4-35B-A3B` 与 `Qwen3.8-Flash-Next`）** — 两级 GPU `AdaptiveCache` + 大页 `HostArena` 异构 CPU/GPU 协同计算、超过 64K 自动切换 INT8 KV（`--kv-type auto`）与 QSA KV 流式卸载、无损投机多 Token 预测（`--mtp`，支持贪心与 `--sample` 拒绝采样）、可选 PLE N-gram 查表卸载至主机内存（`--ple-host-ram`），以及低发热默认 CPU 调度（`--cpu-threads`，默认 `clamp(cores/2, 1, 8)`、`500 µs` 自旋）。
+- **🧠 262K 超长上下文 MoE Hybrid（`Qwen4-35B-A3B` 与 `Qwen3.8-Flash-Next`）** — 两级 GPU `AdaptiveCache` + 大页 `HostArena` 异构 CPU/GPU 协同计算、超过 64K 自动切换 INT8 KV（`--kv-type auto`）与 QSA KV 流式卸载、无损投机多 Token 预测（`--mtp`，支持贪心与 `--sample` 拒绝采样）、可选 PLE N-gram 查表卸载至主机内存（`--ple-host-ram`，Windows 下默认通过 `AILA_Q4E_PLE_SHM=1` 在 DP/PD 多 Worker 间共享同一份表），以及低发热默认 CPU 调度（`--cpu-threads`，默认 `clamp(cores/2, 1, 8)`、`500 µs` 自旋）。
 - **🚀 DFlash 2 块并行投机解码（`--dflash2-model`）** — 支持 `Qwen4-35B-A3B`（`B=8`）与 `Qwen3.5`（`B=16`）外部 5 层并行草稿器（CLI 与 `AilaServer` 均已接入）。同时支持 **greedy 与无损投机拒绝采样**（`temperature > 0`、`top_p`、`top_k <= 64`）、多轮快照回滚（`SaveSnapshot`/`RestoreSnapshot`）与空闲卸载恢复（`262K` 上下文 L0 对等恢复）、默认在线 `Q2/nf4` 量化（仅占 `151.4 MB` 显存 + 主机码本）、单 Level Zero 图融合 Drafter+LM Head+Top-K+Selector、单遍 7/8-row ESIMD W8A16 LM Head、零 Barrier Subgroup-16 Split-K FlashDecoding 块注意力、显存驻留感知的 2/3/4 行自适应 Verify 分块，并与内置 MTP 严格互斥释放 `545 MB` 显存；`Qwen4-35B-A3B` 实测可达 **`126.9 tok/s`（`1.82–1.90×`）**。
 - **🌐 Unified Console WebUI 与黑白双极 TUI 监控（`AilaServer`）** — 跨平台隔离式 C++17 Drogon 服务（Windows 命名管道 / Linux POSIX 管道），支持 `/v1/chat/completions`（SSE 流式、思考预算、跨轮短 `tool_call_id` 复用、LCP 前缀复用与取消保留 N-1 快照、最高 **16 张** 视觉图片、连续批处理）、`/v1/audio/*` 与 `/v1/vision/detections`。内置改版 **Unified Console WebUI**（Chat 支持 `>10K` 增量尾部 Markdown 渲染与剔除 TTFT 的纯 Decode `tok/s`，Monitor 集成 `GET /api/telemetry` 1 Hz 遥测与 MoE 蜂窝驻留热力图，以及 Media Lab、Config、Logs）与交互式 **Obsidian Monochrome TUI**（`--tui` / `AilaServer top`，支持 `--tui-seam block|smooth|tri`）。
 - **🐧 原生 Linux Intel Arc 支持** — 支持 Linux x64 下运行 `Qwen4Exp`（`262K` INT8 KV、DFlash 2）与原生 `AilaServer` / `AilaWorker`，并提供 `process_madvise` 批量 PLE 页预取（`AILA_Q4E_PLE_PREFETCH=1`）。
 - **🎙️ 全栈多模态能力** — Qwen4 / Qwen3.8 / Qwen3.5 视觉理解、Qwen3-ASR（离线与流式转录）、Qwen3-ForcedAligner 词级对齐、Qwen3-TTS（ICL 与 x-vector 零样本音色克隆、CustomVoice、VoiceDesign、24 kHz 流式 PCM，RTF `0.89`）、DiffusionGemma-26B-A4B 块扩散以及 NMS-free YOLO26 目标检测。
+- **🖥️ 多卡并行推理（`PP` / `DP` / `PD` 分离）** — `AilaServer` 提供三种无需 P2P 的双卡 Intel Arc A770（DG2）部署模式（特别感谢 **`大地女神`** 提供双卡 A770 实机支持）：流水线并行（`--pp-devices`，当前支持 `qwen4exp_nf4`，异构显存 DG2 自动按显存加权切分）用于单流提速与 512K 显存池化、数据并行（`--dp-devices`）扩展并发吞吐、PD 分离（`--pd-prefill-devices` / `--pd-decode-devices`）经命名共享内存隔离长 prefill 与实时流式 decode 尾延迟，并内置复杂拓扑准入守卫与 Windows `--ple-host-ram` 跨进程共享去重 — 详见 [docs/multi-gpu.md](docs/multi-gpu.md)。
 - **🔌 稳定隔离的 C API** — 拆分布局的 `AilaShared.dll` 与 `AilaInference.dll` 宿主代理层（无 oneAPI 导入），便于 Python、C#、Rust、Go 与 ComfyUI 安全集成，详见 [docs/C_API.md](docs/C_API.md)。
 
 ---
@@ -76,7 +77,7 @@
 
 | 引擎 | 后端 | 模型 | Prefill | Decode |
 |------|------|------|--------:|-------:|
-| **Aila v0.4.1** | **Aurex ESIMD XMX + 原生 L0 解码图** | **Qwen3.5-4B BNB NF4（含视觉）** | **2,888 tok/s** | **66.7 tok/s** |
+| **Aila v0.4.2** | **Aurex ESIMD XMX + 原生 L0 解码图** | **Qwen3.5-4B BNB NF4（含视觉）** | **2,888 tok/s** | **66.7 tok/s** |
 | Aila v0.1.3 | SYCL + oneDNN（旧架构） | Qwen3.5-4B BNB NF4（含视觉） | 1,649 tok/s | 58.0 tok/s |
 | llama.cpp b8996 | SYCL | Qwen3.5-4B Q4_K_XL | 1,290 tok/s | 28.0 tok/s |
 | llama.cpp b8996 | Vulkan | Qwen3.5-4B Q4_K_XL | 700 tok/s | 60.0 tok/s |
@@ -99,6 +100,25 @@
 |------|------|----:|------|
 | **Aila** | Qwen3-TTS-12Hz-0.6B-Base | **0.89** | 原生 SG=16 BF16 GEMV（较基线 `8.08` 提速 9×，快于实时） |
 
+### 多卡基准测试（双卡 Intel Arc A770 16 GB，Windows 11，`Qwen4-35B-A3B BNB NF4`）
+
+实测环境：双卡 **Intel Arc A770 16 GB**（Windows 11 LTSC，64 GB RAM，驱动 `32.0.101.9261`，oneAPI 2026.2，`--kv-type int8 --ple-host-ram --context 262144 --reuse-sessions 1`，Warmup ON）。特别感谢 **`大地女神`** 提供双卡 A770 实机。完整拓扑守卫与压测详情见 [docs/multi-gpu.md](docs/multi-gpu.md)（英文）。
+
+#### 模式对比（`PP=2` vs `DP=2` vs `PD 1P1D`）
+
+| 模式 | 最适用场景 | 吞吐亮点 | 混合突发 SLA（2 活跃流 + `4.3K`/`8.7K` 冷 prefill） | 启动 / 峰值 RAM（`SHM PLE`） |
+|------|------------|----------|---------------------------------------------------|------------------------------|
+| **PP=2**（`--pp-devices 0,1`） | 单流极速与 512K 显存池化 | `c=1` `--no-mtp` `86.0` / MTP **`112–124.6`** / DFlash 2 **`183.0 tok/s`**（`pp512`）；`c=4` Ping-Pong **`253.6 tok/s`**；`c=8` **`314.4 tok/s`** | TPOT P99 `268.2 ms`，均速 `23.5 tok/s` | `40.0 s` / `10.0 GiB` |
+| **DP=2**（`--dp-devices 0,1`） | 均衡高并发与 2× 前缀缓存 | `c=2` **`103.7`** / `c=4` **`138.8`** / `c=8` **`215.7 tok/s`**（纯解码 `263.9`）；MTP `c=2` **`142.1–143.7 tok/s`** | TPOT P99 `253.4 ms`，均速 `26.0 tok/s` | `53.6 s` / **`23.3 GiB`**（共享前 `46.4 GiB`） |
+| **PD 1P1D**（`--pd-prefill-devices 0 --pd-decode-devices 1`） | 长 prefill 突发 + 低延迟流式解码 | `104.7K` `1,895.1` pp / `49.5` tg_net；命中 D 卡缓存旁路 TTFT **`-80.8%` ~ `-94.3%`** | **TPOT P99 `63.7 ms`**（**4× 改善**），均速 **`52.5 tok/s`**；45K 重压突发 P99 **`47.6 ms`**（DP `3,047.7 ms`） | **`52.1 s`** / **`22.3 GiB`**（共享前 `56.0 GiB`，**`-60%`**） |
+
+#### 长上下文扩展（`PP=2`，512K QSA-V2，全 GPU 常驻 INT8 KV）
+
+| 上下文 | `--no-mtp` Prefill / Decode | `--dflash2-model` Prefill / Decode | 说明 |
+|--------|----------------------------:|-----------------------------------:|------|
+| **256K（`262,144`）** | `3,682.4` / `75.6 tok/s`（`71.2 s`） | `3,686.5` / `73.1 tok/s`（`71.1 s`） | `EAL=5.120`，零冷专家 |
+| **480K（`491,520`）** | `3,153.6` / `70.7 tok/s`（`155.9 s`） | `3,155.5` / **`98.5 tok/s`**（`155.8 s`） | 较 QSA-V2 前基线（`56.7 tok/s`）提升 **`+73.7%`** |
+
 ---
 
 ## 🔧 系统要求与 Aurex 兼容性说明
@@ -115,11 +135,11 @@
 ## 📥 安装与拆分运行时布局
 
 1. 安装最新 **Intel Arc 显卡驱动**。
-2. 从 [GitHub Releases](https://github.com/Blackwood416/Aila/releases) 下载并解压 `Aila-v0.4.1-win64.zip`（Linux 端可从源码编译，详见 [docs/Linux-A770.md](docs/Linux-A770.md) 与 [docs/Linux-chat-server.md](docs/Linux-chat-server.md)）。
+2. 从 [GitHub Releases](https://github.com/Blackwood416/Aila/releases) 下载并解压 `Aila-v0.4.2-win64.zip`（Linux 端可从源码编译，详见 [docs/Linux-A770.md](docs/Linux-A770.md)）。
 3. 将模型目录放入 `./models/`（或直接传入绝对路径）。
 
 ```text
-Aila-v0.4.1-win64/
+Aila-v0.4.2-win64/
 ├── AilaServer.exe              # 纯 MSVC C++17 HTTP/SSE 服务（无 oneAPI 导入）
 ├── AilaShared.dll              # 兼容层 C ABI 宿主代理
 ├── AilaInference.dll           # 异步 C ABI 宿主代理
@@ -193,6 +213,23 @@ Aila-v0.4.1-win64/
 - `--cpu-threads N`（`1..18`，默认 `clamp(cores/2, 1, 8)`）：限制冷专家 CPU 线程池占用。
 - `--tui`、`--tui-compact`、`--tui-plain`、`--tui-seam block|smooth|tri`、`--tui-refresh-ms N`、`top [URL]`、`--attach URL`：内置交互式黑白终端监控（`AilaServer --model ... --tui` 或 `AilaServer top http://127.0.0.1:8080`；按 `s` 可在 `block` `▟` 与 Powerline `smooth` `` 斜切拼缝间实时切换）。
 
+### 多卡并行推理（`PP` / `DP` / `PD` 分离）
+
+无需 P2P 直连即可在双卡 Intel Arc A770（DG2）上启动 `AilaServer`（特别感谢 **`大地女神`** 出借双卡 A770 实机支持；完整参数、拓扑限制与实测选型见 [docs/multi-gpu.md](docs/multi-gpu.md)）：
+
+> **支持范围与限制**：官方验证覆盖双卡 **DG2 A770 16 GB**（`PP` 当前仅支持 `qwen4exp_nf4`；3+ 卡与异构 DG2 为实验性放行；默认拒绝 Xe2 / 核显 / 非 Intel 及跨架构 PP）。**Windows** 下 `--ple-host-ram` 在 DP/PD 多 Worker 间默认共享同一份 `11.92 GiB` 只读内存（`AILA_Q4E_PLE_SHM=1`）；**Linux** 下当前仍按 Worker 私有 `malloc` 分配。异构 DG2（如 A770+A750）可省略 `--pp-split` 启用显存加权自动切分。
+
+```powershell
+# PP 流水线并行（单流高速 / 512K 显存池化，Qwen4Exp）
+.\AilaServer.exe --worker .\AilaWorker.exe --model D:\models\Qwen4-35B-A3B-BNB-NF4 --pp-devices 0,1 --pp-split 20,20 --kv-type int8 --ple-host-ram --context 262144 --sessions 1
+
+# DP 数据并行（扩展均衡多并发吞吐）
+.\AilaServer.exe --worker .\AilaWorker.exe --model D:\models\Qwen4-35B-A3B-BNB-NF4 --dp-devices 0,1 --kv-type int8 --ple-host-ram --context 262144 --sessions 2 --decode-batch-size 2
+
+# PD 分离（长 prefill 突发 + 低尾延迟流式 decode 隔离）
+.\AilaServer.exe --worker .\AilaWorker.exe --model D:\models\Qwen4-35B-A3B-BNB-NF4 --pd-prefill-devices 0 --pd-decode-devices 1 --pd-min-prefill-tokens 256 --kv-type int8 --ple-host-ram --context 262144 --sessions 4 --decode-batch-size 4
+```
+
 ---
 
 ## 📦 模型导出（BNB NF4）
@@ -242,6 +279,7 @@ pwsh -NoProfile -File tools/package-release.ps1
 | <a href="https://github.com/1830488003"><img src="https://github.com/1830488003.png?size=48" width="36" valign="middle" alt="1830488003" /></a> **[@1830488003](https://github.com/1830488003)** | **2** ([#42](https://github.com/Blackwood416/Aila/pull/42), [#43](https://github.com/Blackwood416/Aila/pull/43), [Aurex#2](https://github.com/Blackwood416/Aurex/pull/2)) | 视觉会话后 `Qwen4Exp` 可选 L0 与 MTP 文本续写重放（`AILA_Q4E_VISION_TEXT_REPLAY`、Aurex RoPE 偏移支持）及单流双会话前缀缓存保留（`AILA_Q4E_TWO_CHAT_CACHE`） |
 | <a href="https://github.com/domm671"><img src="https://github.com/domm671.png?size=48" width="36" valign="middle" alt="domm671" /></a> **[@domm671](https://github.com/domm671)** | **1** ([#30](https://github.com/Blackwood416/Aila/pull/30)) | 修复 `simdjson` 单头文件合并源码导致的 `AilaServer` 头文件依赖校验构建失败 |
 | <a href="https://github.com/yeweimei"><img src="https://github.com/yeweimei.png?size=48" width="36" valign="middle" alt="yeweimei" /></a> **[@yeweimei](https://github.com/yeweimei)** | **1** ([#23](https://github.com/Blackwood416/Aila/pull/23)) | 非 Windows 平台基于 `stb_image` 的图像解码支持 |
+| <a href="https://github.com/qqjoyko"><img src="https://github.com/qqjoyko.png?size=48" width="36" valign="middle" alt="qqjoyko" /></a> **[@qqjoyko](https://github.com/qqjoyko)** | **1** ([#44](https://github.com/Blackwood416/Aila/pull/44)) | Linux 混合 P/E 核物理拓扑发现与 `pthread_setaffinity_np` 线程绑核（`CpuTilePool`），以及基于 Level Zero Sysman（`zesMemoryGetState`）的实时显存预算保护 |
 
 ---
 

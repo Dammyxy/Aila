@@ -91,6 +91,17 @@ struct BackendDecodeInput {
     bool captureLogits = false;
 };
 
+struct BackendSpecPingPongInput {
+    SessionBackend* backend = nullptr;
+    int pendingToken = -1;
+    int maxEmitTokens = 0;
+    DecodeWindowSelector acceptToken;
+    const SamplingInput* sampling = nullptr;
+    bool draftNextIfContinuing = false;
+    int nextMaxEmitTokens = 0;
+    const SamplingInput* nextSampling = nullptr;
+};
+
 // Device-independent seam for a real model session and CPU test executors.
 // Forward consumes its input and finishes its session/device consumers before
 // returning. Model-owned preparation may retain a copy of a known next chunk.
@@ -138,6 +149,29 @@ public:
     }
     virtual std::vector<ExecutionResult> ForwardDecodeBatch(
         const std::vector<BackendDecodeInput>& rows);
+    virtual bool SupportsPipelinePingPong() const noexcept { return false; }
+    virtual void ExecutePipelinePingPongStep(
+        const std::vector<BackendDecodeInput>& stage0Rows, uint32_t stage0Slot,
+        const std::vector<BackendDecodeInput>& tailRows, uint32_t tailSlot,
+        std::vector<ExecutionResult>& tailResults) {
+        (void)stage0Rows; (void)stage0Slot; (void)tailRows; (void)tailSlot; (void)tailResults;
+        throw Error(ErrorCode::UnsupportedModel, "Session backend does not support PP ping-pong");
+    }
+    virtual bool SupportsPipelineSpecPingPong() const noexcept { return false; }
+    virtual bool IsSpecWindowValid() const noexcept { return false; }
+    virtual std::shared_ptr<void> BeginPipelineSpecPingPong(
+        const std::vector<SessionBackend*>& members) {
+        (void)members;
+        throw Error(ErrorCode::UnsupportedModel, "Session backend does not support PP spec ping-pong");
+    }
+    virtual std::optional<DecodeWindowResult> ExecutePipelineSpecPingPongBeat(
+        void* poolHandle,
+        const BackendSpecPingPongInput* stage0In, uint32_t stage0Slot,
+        const BackendSpecPingPongInput* tailIn, uint32_t tailSlot,
+        const std::vector<BackendSpecPingPongInput>& preludeDrafts) {
+        (void)poolHandle; (void)stage0In; (void)stage0Slot; (void)tailIn; (void)tailSlot; (void)preludeDrafts;
+        throw Error(ErrorCode::UnsupportedModel, "Session backend does not support PP spec ping-pong");
+    }
     virtual VisionEncodeResult EncodeVisionImages(const std::vector<std::string>& imagePaths);
     virtual void ApplyVisionPrompt(const std::vector<int>& promptIds);
     virtual void OnLeaseAcquired() noexcept {}
@@ -145,6 +179,18 @@ public:
     virtual bool IsLeased() const noexcept { return false; }
     virtual bool IsGpuSuspended() const noexcept { return false; }
     virtual bool SuspendGpuStateLocked() { return false; }
+    virtual bool SupportsStateTransfer() const noexcept { return false; }
+    virtual size_t EstimateStateTransferBytes() const {
+        throw Error(ErrorCode::UnsupportedModel, "Session backend does not support state transfer");
+    }
+    virtual size_t ExportState(void* dst, size_t capacity) {
+        (void)dst; (void)capacity;
+        throw Error(ErrorCode::UnsupportedModel, "Session backend does not support state transfer");
+    }
+    virtual void ImportState(const void* src, size_t size) {
+        (void)src; (void)size;
+        throw Error(ErrorCode::UnsupportedModel, "Session backend does not support state transfer");
+    }
 };
 
 class RequestState;
@@ -155,6 +201,17 @@ struct SessionDecodeInput {
     int tokenId = -1;
     const SamplingInput* sampling = nullptr;
     bool captureLogits = false;
+};
+
+struct SessionSpecPingPongInput {
+    SessionState* session = nullptr;
+    int pendingToken = -1;
+    int maxEmitTokens = 0;
+    DecodeWindowSelector acceptToken;
+    const SamplingInput* sampling = nullptr;
+    bool draftNextIfContinuing = false;
+    int nextMaxEmitTokens = 0;
+    const SamplingInput* nextSampling = nullptr;
 };
 
 // A session has one active request. Read-only snapshots may wait for a step;
@@ -172,7 +229,14 @@ public:
     const void* DecodeBatchKey() const noexcept { return backend->DecodeBatchKey(); }
     bool Busy() const noexcept { return busy.load(); }
     bool SupportsDecodeWindow() const noexcept { return backend->SupportsDecodeWindow(); }
+    bool SupportsPipelinePingPong() const noexcept { return backend->SupportsPipelinePingPong(); }
+    bool SupportsPipelineSpecPingPong() const noexcept { return backend->SupportsPipelineSpecPingPong(); }
+    bool IsSpecWindowValid() const noexcept { return backend->IsSpecWindowValid(); }
     int MaxDecodeWindowWidth() const noexcept { return backend->MaxDecodeWindowWidth(); }
+    bool SupportsStateTransfer() const noexcept { return backend->SupportsStateTransfer(); }
+    size_t EstimateStateTransferBytes() const;
+    size_t ExportState(void* dst, size_t capacity);
+    void ImportState(const void* src, size_t size);
 
     void Reset();
     int Truncate(int length);
@@ -201,6 +265,16 @@ private:
                             const int* nextTokens = nullptr, int nextCount = 0);
     static std::vector<ExecutionResult> ExecuteDecodeBatch(
         const std::vector<SessionDecodeInput>& rows);
+    static std::vector<ExecutionResult> ExecutePipelinePingPongStep(
+        const std::vector<SessionDecodeInput>& stage0Rows, uint32_t stage0Slot,
+        const std::vector<SessionDecodeInput>& tailRows, uint32_t tailSlot);
+    static std::shared_ptr<void> BeginPipelineSpecPingPong(
+        const std::vector<SessionState*>& sessions);
+    static std::optional<DecodeWindowResult> ExecutePipelineSpecPingPongBeat(
+        SessionState* anchor, void* poolHandle,
+        const SessionSpecPingPongInput* stage0In, uint32_t stage0Slot,
+        const SessionSpecPingPongInput* tailIn, uint32_t tailSlot,
+        const std::vector<SessionSpecPingPongInput>& preludeDrafts);
 
     std::unique_ptr<SessionBackend> backend;
     const int capacity;

@@ -143,6 +143,45 @@ VisionEncodeResult SessionState::EncodeVisionImages(const std::vector<std::strin
     }
 }
 
+size_t SessionState::EstimateStateTransferBytes() const {
+    std::lock_guard<std::mutex> lock(operationMutex);
+    return backend->EstimateStateTransferBytes();
+}
+
+size_t SessionState::ExportState(void* dst, size_t capacity) {
+    aila::ScopedLogDeferral deferLogs;
+    Acquire();
+    try {
+        std::lock_guard<std::mutex> lock(operationMutex);
+        if (!dst || capacity == 0) {
+            throw Error(ErrorCode::InvalidArgument, "ExportState destination buffer must be non-empty");
+        }
+        const size_t written = backend->ExportState(dst, capacity);
+        Release();
+        return written;
+    } catch (...) {
+        Release();
+        throw;
+    }
+}
+
+void SessionState::ImportState(const void* src, size_t size) {
+    aila::ScopedLogDeferral deferLogs;
+    Acquire();
+    try {
+        std::lock_guard<std::mutex> lock(operationMutex);
+        if (!src || size == 0) {
+            throw Error(ErrorCode::InvalidArgument, "ImportState source buffer must be non-empty");
+        }
+        backend->ImportState(src, size);
+        (void)CheckedContextLength(*backend, capacity);
+        Release();
+    } catch (...) {
+        Release();
+        throw;
+    }
+}
+
 void SessionState::ApplyVisionPrompt(const std::vector<int>& promptIds) {
     aila::ScopedLogDeferral deferLogs;
     Acquire();
@@ -310,6 +349,93 @@ std::vector<ExecutionResult> SessionState::ExecuteDecodeBatch(
     return results;
 }
 
+std::vector<ExecutionResult> SessionState::ExecutePipelinePingPongStep(
+    const std::vector<SessionDecodeInput>& stage0Rows, uint32_t stage0Slot,
+    const std::vector<SessionDecodeInput>& tailRows, uint32_t tailSlot) {
+    if (stage0Rows.empty() && tailRows.empty()) {
+        return {};
+    }
+    if (stage0Rows.size() > MaxDecodeBatchSize || tailRows.size() > MaxDecodeBatchSize) {
+        throw Error(ErrorCode::InvalidArgument, "PP ping-pong micro-batch exceeds MaxDecodeBatchSize");
+    }
+    std::vector<SessionState*> ordered;
+    ordered.reserve(stage0Rows.size() + tailRows.size());
+    for (const auto& row : stage0Rows) {
+        if (!row.session) throw Error(ErrorCode::InvalidArgument, "PP ping-pong stage0 session must not be null");
+        ordered.push_back(row.session);
+    }
+    for (const auto& row : tailRows) {
+        if (!row.session) throw Error(ErrorCode::InvalidArgument, "PP ping-pong tail session must not be null");
+        ordered.push_back(row.session);
+    }
+    std::sort(ordered.begin(), ordered.end(), std::less<SessionState*>{});
+    if (std::adjacent_find(ordered.begin(), ordered.end()) != ordered.end()) {
+        throw Error(ErrorCode::InvalidArgument, "PP ping-pong requires disjoint stage0 and tail sessions");
+    }
+    SessionState* anchor = !stage0Rows.empty() ? stage0Rows.front().session : tailRows.front().session;
+    const void* key = anchor->DecodeBatchKey();
+    if (!key || !anchor->SupportsPipelinePingPong()) {
+        throw Error(ErrorCode::UnsupportedModel, "Session backend does not support PP ping-pong");
+    }
+    for (auto* s : ordered) {
+        if (s->DecodeBatchKey() != key) {
+            throw Error(ErrorCode::InvalidArgument, "PP ping-pong sessions must share the same loaded model");
+        }
+    }
+
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(ordered.size());
+    for (auto* s : ordered) locks.emplace_back(s->operationMutex);
+
+    std::vector<int> stage0Positions;
+    std::vector<BackendDecodeInput> stage0Inputs;
+    stage0Positions.reserve(stage0Rows.size());
+    stage0Inputs.reserve(stage0Rows.size());
+    for (const auto& row : stage0Rows) {
+        auto& session = *row.session;
+        if (row.tokenId < 0 || row.tokenId >= session.vocabSize) {
+            throw Error(ErrorCode::InvalidArgument, "PP ping-pong stage0 token ID out of range");
+        }
+        const int position = CheckedContextLength(*session.backend, session.capacity);
+        if (position == session.capacity) {
+            throw Error(ErrorCode::ContextOverflow, "PP ping-pong stage0 token exceeds context capacity");
+        }
+        stage0Positions.push_back(position);
+        stage0Inputs.push_back({session.backend.get(), row.tokenId, row.sampling, row.captureLogits});
+    }
+
+    std::vector<BackendDecodeInput> tailInputs;
+    tailInputs.reserve(tailRows.size());
+    for (const auto& row : tailRows) {
+        auto& session = *row.session;
+        tailInputs.push_back({session.backend.get(), row.tokenId, row.sampling, row.captureLogits});
+    }
+
+    std::vector<ExecutionResult> tailResults;
+    anchor->backend->ExecutePipelinePingPongStep(
+        stage0Inputs, stage0Slot, tailInputs, tailSlot, tailResults);
+
+    for (size_t i = 0; i < stage0Rows.size(); ++i) {
+        const auto& session = *stage0Rows[i].session;
+        if (CheckedContextLength(*session.backend, session.capacity) != stage0Positions[i] + 1) {
+            throw Error(ErrorCode::RuntimeFault, "PP ping-pong stage0 did not advance session length by 1");
+        }
+    }
+    if (tailResults.size() != tailRows.size()) {
+        throw Error(ErrorCode::RuntimeFault, "PP ping-pong tail returned invalid result count");
+    }
+    for (size_t i = 0; i < tailRows.size(); ++i) {
+        const auto& session = *tailRows[i].session;
+        if (tailRows[i].sampling && (tailResults[i].tokenId < 0 || tailResults[i].tokenId >= session.vocabSize)) {
+            throw Error(ErrorCode::RuntimeFault, "PP ping-pong tail sampled invalid token ID");
+        }
+        if (tailRows[i].captureLogits && tailResults[i].logits.size() != static_cast<size_t>(session.vocabSize)) {
+            throw Error(ErrorCode::RuntimeFault, "PP ping-pong tail returned invalid logits size");
+        }
+    }
+    return tailResults;
+}
+
 std::vector<std::vector<float>> SessionState::ForwardDecodeBatchLogits(
     const std::vector<std::shared_ptr<SessionState>>& sessions,
     const std::vector<int>& tokenIds) {
@@ -344,6 +470,95 @@ std::vector<std::vector<float>> SessionState::ForwardDecodeBatchLogits(
         for (size_t i = 0; i < acquired; ++i) sessions[i]->Release();
         throw;
     }
+}
+
+
+std::shared_ptr<void> SessionState::BeginPipelineSpecPingPong(
+    const std::vector<SessionState*>& sessions) {
+    if (sessions.empty()) {
+        throw Error(ErrorCode::InvalidArgument, "PP spec ping-pong requires at least one session");
+    }
+    std::vector<SessionState*> ordered = sessions;
+    std::sort(ordered.begin(), ordered.end(), std::less<SessionState*>{});
+    if (std::adjacent_find(ordered.begin(), ordered.end()) != ordered.end()) {
+        throw Error(ErrorCode::InvalidArgument, "PP spec ping-pong sessions must be distinct");
+    }
+    SessionState* anchor = sessions.front();
+    const void* key = anchor->DecodeBatchKey();
+    if (!key || !anchor->SupportsPipelineSpecPingPong()) {
+        throw Error(ErrorCode::UnsupportedModel, "Session backend does not support PP spec ping-pong");
+    }
+    for (auto* s : ordered) {
+        if (!s || s->DecodeBatchKey() != key) {
+            throw Error(ErrorCode::InvalidArgument, "PP spec ping-pong sessions must share the same loaded model");
+        }
+    }
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(ordered.size());
+    for (auto* s : ordered) locks.emplace_back(s->operationMutex);
+
+    std::vector<SessionBackend*> backends;
+    backends.reserve(sessions.size());
+    for (auto* s : sessions) backends.push_back(s->backend.get());
+    return anchor->backend->BeginPipelineSpecPingPong(backends);
+}
+
+std::optional<DecodeWindowResult> SessionState::ExecutePipelineSpecPingPongBeat(
+    SessionState* anchor, void* poolHandle,
+    const SessionSpecPingPongInput* stage0In, uint32_t stage0Slot,
+    const SessionSpecPingPongInput* tailIn, uint32_t tailSlot,
+    const std::vector<SessionSpecPingPongInput>& preludeDrafts) {
+    if (!anchor || !poolHandle) {
+        throw Error(ErrorCode::InvalidArgument, "PP spec ping-pong beat requires valid anchor and pool");
+    }
+    std::vector<SessionState*> ordered;
+    if (stage0In && stage0In->session) ordered.push_back(stage0In->session);
+    if (tailIn && tailIn->session) ordered.push_back(tailIn->session);
+    for (const auto& pd : preludeDrafts) {
+        if (pd.session) ordered.push_back(pd.session);
+    }
+    std::sort(ordered.begin(), ordered.end(), std::less<SessionState*>{});
+    ordered.erase(std::unique(ordered.begin(), ordered.end()), ordered.end());
+    if (stage0In && tailIn && stage0In->session == tailIn->session) {
+        throw Error(ErrorCode::InvalidArgument, "PP spec ping-pong stage0 and tail must be disjoint sessions");
+    }
+
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(ordered.size());
+    for (auto* s : ordered) locks.emplace_back(s->operationMutex);
+
+    auto convert = [](const SessionSpecPingPongInput& in) -> BackendSpecPingPongInput {
+        BackendSpecPingPongInput out{};
+        out.backend = in.session->backend.get();
+        out.pendingToken = in.pendingToken;
+        out.maxEmitTokens = in.maxEmitTokens;
+        out.acceptToken = in.acceptToken;
+        out.sampling = in.sampling;
+        out.draftNextIfContinuing = in.draftNextIfContinuing;
+        out.nextMaxEmitTokens = in.nextMaxEmitTokens;
+        out.nextSampling = in.nextSampling;
+        return out;
+    };
+
+    BackendSpecPingPongInput s0Converted{}, tailConverted{};
+    const BackendSpecPingPongInput* s0Ptr = nullptr;
+    const BackendSpecPingPongInput* tailPtr = nullptr;
+    if (stage0In && stage0In->session) {
+        s0Converted = convert(*stage0In);
+        s0Ptr = &s0Converted;
+    }
+    if (tailIn && tailIn->session) {
+        tailConverted = convert(*tailIn);
+        tailPtr = &tailConverted;
+    }
+    std::vector<BackendSpecPingPongInput> pdConverted;
+    pdConverted.reserve(preludeDrafts.size());
+    for (const auto& pd : preludeDrafts) {
+        if (pd.session) pdConverted.push_back(convert(pd));
+    }
+
+    return anchor->backend->ExecutePipelineSpecPingPongBeat(
+        poolHandle, s0Ptr, stage0Slot, tailPtr, tailSlot, pdConverted);
 }
 
 } // namespace aila::inference

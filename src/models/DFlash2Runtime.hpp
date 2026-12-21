@@ -62,6 +62,30 @@ struct DFlash2StepResult {
     bool stopped_budget = false;
 };
 
+struct DFlash2SpecSessionCtx {
+    Qwen4ExpBnb4Backend::Session* session = nullptr;
+    DFlash2DraftModel::State* state = nullptr;
+    int32_t anchor_token = -1;
+    std::vector<int32_t> verify_ids;   // [B]: [anchor, prop_0, ..., prop_{B-2}]
+    std::vector<float> draft_margins;  // [B-1]
+    DFlash2DraftDist draft_dist{};
+    int block_off = 0;                 // offset within current B-token draft block
+    bool used_l0_draft = false;
+    bool has_draft = false;
+    bool stage0_was_l0 = false;
+};
+
+struct DFlash2PendingStage0Rollback {
+    bool valid = false;
+    Qwen4ExpBnb4Backend::Session* session = nullptr;
+    std::array<int32_t, 4> verify_tokens{};
+    int chunk_start_pos = 0;
+    int chunk = 0;
+    int commit_len = 0;
+    int restore_idxk_slots = 0;
+    bool stage0_was_l0 = true;
+};
+
 class DFlash2Runtime {
 public:
     DFlash2Runtime();
@@ -91,7 +115,12 @@ public:
     size_t RuntimeDeviceBytes() const noexcept { return runtime_device_bytes_; }
 
     std::unique_ptr<DFlash2DraftModel::State> CreateState(Context& ctx, int max_seq_len) const {
-        return draft_.CreateState(ctx, max_seq_len);
+        return draft_.CreateState(ctx_ ? *ctx_ : ctx, max_seq_len);
+    }
+    void SyncDraftQueue() {
+        if (ctx_ && head_ctx_ && ctx_ != head_ctx_) {
+            ctx_->synchronize();
+        }
     }
 
     // --- Qwen3.5 Hybrid Target execution ---
@@ -159,6 +188,38 @@ public:
     bool RestoreSnapshot(Context& ctx, DFlash2DraftModel::State& state, int target_len, bool was_valid);
     void SuspendState(Context& ctx, DFlash2DraftModel::State& state);
     void ResumeState(Context& ctx, DFlash2DraftModel::State& state);
+    size_t EstimatePdDraftBytes(const DFlash2DraftModel::State& state) const;
+    size_t ExportPdDraftState(Context& ctx, DFlash2DraftModel::State& state, void* dst, size_t capacity);
+    bool ImportPdDraftState(Context& ctx, DFlash2DraftModel::State& state, const void* src, size_t size, int expectedTargetLength);
+
+    // --- Overlapped PP=2 Speculative Ping-Pong hooks (Qwen4Exp) ---
+    void DraftQwen4ExpSpecPingPong(Qwen4ExpBnb4Backend& target,
+                                   Qwen4ExpBnb4Backend::Session& session,
+                                   DFlash2DraftModel::State& state,
+                                   int32_t anchor_token,
+                                   const DFlash2DraftSamplingParams* sampling,
+                                   DFlash2SpecSessionCtx& out_ctx);
+    int ChooseQwen4ExpVerifyChunk(const DFlash2SpecSessionCtx& sctx,
+                                  int max_emit_tokens,
+                                  bool do_sample) const;
+    void RunQwen4ExpSpecStage0(Context& head_ctx,
+                               Qwen4ExpBnb4Backend& head_target,
+                               DFlash2SpecSessionCtx& sctx,
+                               int chunk,
+                               uint32_t slot,
+                               const DFlash2PendingStage0Rollback* prev_rb);
+    DFlash2StepResult RunQwen4ExpSpecStageTailAndDraft(
+        Qwen4ExpBnb4Backend& head_target,
+        DFlash2SpecSessionCtx& sctx,
+        int chunk,
+        uint32_t slot,
+        int max_emit_tokens,
+        const std::function<bool(int32_t)>& is_eos,
+        const DFlash2DraftSamplingParams* sampling,
+        DFlash2PendingStage0Rollback& out_stage0_rb,
+        bool draft_next_if_continuing,
+        const DFlash2DraftSamplingParams* next_sampling);
+    void FlushQwen4ExpSpecStage0Rollback(uint32_t slot, DFlash2PendingStage0Rollback& rb);
 
 private:
     void EnsureCommonBuffers(Context& ctx);
@@ -175,25 +236,38 @@ private:
 
     struct Q4L0CopyCapture;
     struct Q4L0RollbackCache;
+    struct Q4StageState;
+    Qwen4ExpBnb4Backend::Session& Q4StageSession(Qwen4ExpBnb4Backend::Session& head_sess, size_t stage_idx);
+    void MergePeerAuxTapsToTail(Qwen4ExpBnb4Backend& head_target, bf16* tail_dst_dev,
+                                int rows, bool use_l0_decode_path);
+    void ScatterReceivedStage0AuxToTail(bf16* tail_dst_dev, int rows, bool use_l0_decode_path);
+    Q4StageState& GetQ4Stage0Slot(uint32_t slot);
+    void CaptureQwen4ExpStage(Q4StageState& st, Qwen4ExpBnb4Backend::Session& session,
+                              bool sycl_already_idle);
     void CaptureQwen4ExpState(Context& ctx, Qwen4ExpBnb4Backend& target,
                               Qwen4ExpBnb4Backend::Session& session,
                               bool sycl_already_idle = false);
-    bool TrySubmitQ4L0CopyCapture(Context& ctx, Qwen4ExpBnb4Backend& target,
-                                  Qwen4ExpBnb4Backend::Session& session);
+    bool TrySubmitQ4StageL0CopyCapture(Q4StageState& st, Qwen4ExpBnb4Backend::Session& session);
+    void WaitStageQ4L0Capture(Q4StageState& st);
     void WaitPendingQ4L0Capture();
-    bool TrySubmitQ4L0Rollback(Context& ctx, Qwen4ExpBnb4Backend& target,
-                               Qwen4ExpBnb4Backend::Session& session,
-                               const int32_t* verify_tokens,
-                               int commit_len,
-                               int restore_idxk_tail_slots = 0);
+    bool TrySubmitQ4StageL0Rollback(Q4StageState& st, Qwen4ExpBnb4Backend::Session& session,
+                                    const int32_t* verify_tokens, int commit_len,
+                                    int restore_idxk_tail_slots);
+    void WaitStageQ4L0Rollback(Q4StageState& st);
     void WaitPendingQ4L0Rollback();
+    bool RestoreAndReplayQwen4ExpStage(Q4StageState& st, Qwen4ExpBnb4Backend::Session& session,
+                                       const int32_t* verify_tokens, int commit_len,
+                                       int restore_idxk_tail_slots);
     bool RestoreAndReplayQwen4ExpState(Context& ctx, Qwen4ExpBnb4Backend& target,
                                        Qwen4ExpBnb4Backend::Session& session,
                                        const int32_t* verify_tokens,
                                        int commit_len,
                                        int restore_idxk_tail_slots = 0);
 
-    Context* ctx_ = nullptr;
+    Context* ctx_ = nullptr;          // Draft execution Context (PP tail stage, or head when PP=1)
+    Context* head_ctx_ = nullptr;     // Head stage Context (for Stage 0 token IDs & sync checks)
+    Qwen4ExpBnb4Backend* q4_head_target_ = nullptr;
+    Qwen4ExpBnb4Backend* q4_draft_target_ = nullptr;
     DFlash2DraftModel draft_;
     DFlash2Stats stats_;
     size_t runtime_device_bytes_ = 0;
@@ -222,27 +296,15 @@ private:
     size_t q35_state_floats_ = 0;
     size_t q35_conv_floats_ = 0;
 
-    // Qwen4Exp GDN + PLE + QSA checkpoint & replay buffers
-    Tensor q4_gdn_state_ckpt_;
-    Tensor q4_gdn_conv_ckpt_;
-    Tensor q4_ple_conv_ckpt_;
-    Tensor q4_indexer_k_tail_ckpt_;
-    Tensor q4_linear_inputs_dev_;
-    std::vector<int> q4_saved_conv_heads_;
-    std::vector<int> q4_saved_compressed_blocks_;
-    std::array<int, 2> q4_saved_ple_tokens_{};
-    int q4_saved_ple_head_ = 0;
-    int q4_saved_len_ = 0;
-    int q4_saved_no_miss_ = 0;
+    // Qwen4Exp per-stage GDN + PLE + QSA checkpoint, replay, and cross-stage aux tap buffers
+    std::vector<std::unique_ptr<Q4StageState>> q4_stages_;
+    std::unique_ptr<Q4StageState> q4_stage0_slot1_;
     size_t q4_state_floats_ = 0;
     size_t q4_conv_floats_ = 0;
     size_t q4_ple_row_floats_ = 0;
+    size_t q4_max_gdn_v_dim_ = 0;
     uint8_t* q4_anchor_embed_host_ = nullptr;
     bool q4_mask_embeds_cached_ = false;
-    bool q4_last_step_sycl_rollback_ = false;
-    sycl::event q4_rollback_ev_{};
-    std::unique_ptr<Q4L0CopyCapture> q4_l0_capture_;
-    std::unique_ptr<Q4L0RollbackCache> q4_l0_rollback_;
     int q4_last_swap_pos_ = 0;
 };
 

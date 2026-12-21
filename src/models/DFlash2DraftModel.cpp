@@ -14,7 +14,9 @@
 #include "simdjson.h"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstring>
+#include <limits>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -373,8 +375,25 @@ bool ValidateDFlash2AgainstTarget(const DFlash2Config& cfg,
 }
 
 struct DFlash2DraftModel::DraftL0Plan {
+    static constexpr int kMaxEntries = 8;
+    struct Entry {
+        ze_command_list_handle_t cl = nullptr;
+        uint64_t last_used = 0;
+        uint64_t state_id = 0;
+        uint64_t alloc_gen = 0;
+        const void* state_k0 = nullptr;
+        const void* state_v0 = nullptr;
+        int kv_capacity = 0;
+        DFlash2LmHeadL0Desc lm_head{};
+        const void* logits_dev = nullptr;
+        bool use_host_anchor = false;
+        const void* mask_embeds_dev = nullptr;
+        const void* block_embeds_dev_fallback = nullptr;
+        bool codebooks_on_host = false;
+    };
     aurex::Context* actx = nullptr;
-    ze_command_list_handle_t cl = nullptr;
+    std::array<Entry, kMaxEntries> entries{};
+    uint64_t use_clock = 0;
     std::unique_ptr<aurex::EventPool> events;
 
     int32_t* d_prefix_len = nullptr;
@@ -398,26 +417,31 @@ struct DFlash2DraftModel::DraftL0Plan {
     double prof_l0_other_ms = 0.0;
     int prof_steps = 0;
 
-    // Cache key fields
-    uint64_t state_id = 0;
-    uint64_t alloc_gen = 0;
-    const void* state_k0 = nullptr;
-    const void* state_v0 = nullptr;
-    int kv_capacity = 0;
-    DFlash2LmHeadL0Desc lm_head{};
-    const void* logits_dev = nullptr;
-    bool use_host_anchor = false;
-    const void* mask_embeds_dev = nullptr;
-    const void* block_embeds_dev_fallback = nullptr;
-    bool codebooks_on_host = false;
-
-    void DestroyCommandList() {
-        if (cl) {
+    void DestroyEntry(Entry& e) {
+        if (e.cl) {
             if (actx) {
                 (void)zeCommandQueueSynchronize(actx->ze_compute_queue(), UINT64_MAX);
             }
-            (void)zeCommandListDestroy(cl);
-            cl = nullptr;
+            (void)zeCommandListDestroy(e.cl);
+            e.cl = nullptr;
+        }
+        e.state_id = 0;
+        e.last_used = 0;
+    }
+
+    void DestroyCommandList() {
+        bool any = false;
+        for (const auto& e : entries) { if (e.cl) { any = true; break; } }
+        if (any && actx) {
+            (void)zeCommandQueueSynchronize(actx->ze_compute_queue(), UINT64_MAX);
+        }
+        for (auto& e : entries) {
+            if (e.cl) {
+                (void)zeCommandListDestroy(e.cl);
+                e.cl = nullptr;
+            }
+            e.state_id = 0;
+            e.last_used = 0;
         }
     }
 
@@ -443,19 +467,24 @@ struct DFlash2DraftModel::DraftL0Plan {
 DFlash2DraftModel::DFlash2DraftModel() = default;
 
 struct DFlash2DraftModel::CtxL0Plan {
+    static constexpr int kMaxEntries = 8;
+    struct Entry {
+        ze_command_list_handle_t cls[4]{nullptr, nullptr, nullptr, nullptr};
+        uint64_t last_used = 0;
+        uint64_t state_id = 0;
+        uint64_t alloc_gen = 0;
+        const void* state_k0 = nullptr;
+        const void* state_v0 = nullptr;
+        int kv_capacity = 0;
+        const void* src_dev = nullptr;
+    };
     aurex::Context* actx = nullptr;
-    ze_command_list_handle_t cls[4]{nullptr, nullptr, nullptr, nullptr};
+    std::array<Entry, kMaxEntries> entries{};
+    uint64_t use_clock = 0;
     std::unique_ptr<aurex::EventPool> events;
     int32_t* d_start_pos = nullptr;
     int32_t* h_start_pos = nullptr;
     bool pending = false;
-
-    uint64_t state_id = 0;
-    uint64_t alloc_gen = 0;
-    const void* state_k0 = nullptr;
-    const void* state_v0 = nullptr;
-    int kv_capacity = 0;
-    const void* src_dev = nullptr;
 
     void WaitPending() {
         if (pending && events) {
@@ -464,16 +493,37 @@ struct DFlash2DraftModel::CtxL0Plan {
         }
     }
 
+    void DestroyEntry(Entry& e) {
+        WaitPending();
+        bool any = false;
+        for (int i = 0; i < 4; ++i) { if (e.cls[i]) { any = true; break; } }
+        if (any && actx) {
+            (void)zeCommandQueueSynchronize(actx->ze_compute_queue(), UINT64_MAX);
+        }
+        for (int i = 0; i < 4; ++i) {
+            if (e.cls[i]) {
+                (void)zeCommandListDestroy(e.cls[i]);
+                e.cls[i] = nullptr;
+            }
+        }
+        e.state_id = 0;
+        e.last_used = 0;
+    }
+
     void DestroyCommandLists() {
         WaitPending();
         if (actx) {
             (void)zeCommandQueueSynchronize(actx->ze_compute_queue(), UINT64_MAX);
         }
-        for (int i = 0; i < 4; ++i) {
-            if (cls[i]) {
-                (void)zeCommandListDestroy(cls[i]);
-                cls[i] = nullptr;
+        for (auto& e : entries) {
+            for (int i = 0; i < 4; ++i) {
+                if (e.cls[i]) {
+                    (void)zeCommandListDestroy(e.cls[i]);
+                    e.cls[i] = nullptr;
+                }
             }
+            e.state_id = 0;
+            e.last_used = 0;
         }
     }
 
@@ -579,6 +629,204 @@ sycl::event unpack_draft_kv_range_h2d(Context& ctx,
     return last_ev;
 }
 } // namespace
+
+
+namespace {
+
+struct PdDFlash2DraftHeader {
+    char magic[8];
+    uint32_t version;
+    int32_t prefix_len;
+    int32_t start_pos;
+    int32_t count;
+    int32_t num_layers;
+    int32_t num_kv_heads;
+    int32_t head_dim;
+    int32_t sliding_window;
+    uint64_t payload_bytes;
+};
+static_assert(sizeof(PdDFlash2DraftHeader) == 48, "PdDFlash2DraftHeader layout must stay stable");
+constexpr char kPdDFlash2Magic[8] = {'A', 'I', 'L', 'A', 'D', 'F', '2', '1'};
+constexpr uint32_t kPdDFlash2Version = 1;
+
+} // namespace
+
+size_t DFlash2DraftModel::EstimatePdDraftBytes(const State& state) const {
+    if (!loaded_ || state.gpu_suspended || state.prefix_len <= 0 ||
+        state.layers.size() != layers_.size() || state.kv_capacity <= 0) {
+        return 0;
+    }
+    const int keep = std::min(state.prefix_len, state.kv_capacity);
+    const size_t kv_dim = static_cast<size_t>(cfg_.num_key_value_heads) * static_cast<size_t>(cfg_.head_dim);
+    const size_t data_bytes = static_cast<size_t>(cfg_.num_hidden_layers) * 2u *
+                              static_cast<size_t>(keep) * kv_dim * sizeof(bf16);
+    if (data_bytes > (std::numeric_limits<size_t>::max)() - sizeof(PdDFlash2DraftHeader)) {
+        throw std::overflow_error("PD DFlash2 draft transfer byte size overflow");
+    }
+    return sizeof(PdDFlash2DraftHeader) + data_bytes;
+}
+
+size_t DFlash2DraftModel::ExportPdDraftState(
+    Context& ctx, State& state, void* dst, size_t capacity) {
+    if (!loaded_ || state.gpu_suspended || state.prefix_len <= 0 ||
+        state.layers.size() != layers_.size() || state.kv_capacity <= 0 || !dst) {
+        return 0;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    WaitPendingContextSync();
+    WaitPendingL0ContextSync();
+    ctx.synchronize();
+
+    const size_t required = EstimatePdDraftBytes(state);
+    if (required == 0 || capacity < required) {
+        return 0;
+    }
+    const int keep = std::min(state.prefix_len, state.kv_capacity);
+    const int start_pos = state.prefix_len - keep;
+
+    PdDFlash2DraftHeader hdr{};
+    std::memcpy(hdr.magic, kPdDFlash2Magic, sizeof(kPdDFlash2Magic));
+    hdr.version = kPdDFlash2Version;
+    hdr.prefix_len = state.prefix_len;
+    hdr.start_pos = start_pos;
+    hdr.count = keep;
+    hdr.num_layers = cfg_.num_hidden_layers;
+    hdr.num_kv_heads = cfg_.num_key_value_heads;
+    hdr.head_dim = cfg_.head_dim;
+    hdr.sliding_window = cfg_.sliding_window;
+    hdr.payload_bytes = static_cast<uint64_t>(required);
+
+    uint8_t* out = static_cast<uint8_t*>(dst);
+    std::memcpy(out, &hdr, sizeof(hdr));
+    bf16* dataOut = reinterpret_cast<bf16*>(out + sizeof(hdr));
+
+    const int kv_dim = cfg_.num_key_value_heads * cfg_.head_dim;
+    const size_t row_elems = static_cast<size_t>(kv_dim);
+    const size_t layer_elems = 2u * static_cast<size_t>(keep) * row_elems;
+    const int cap = state.kv_capacity;
+    const int ring0 = start_pos % cap;
+    const int first = std::min(keep, cap - ring0);
+    const int second = keep - first;
+    sycl::event last_ev{};
+    bool have_ev = false;
+    for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
+        const auto& lk = state.layers[static_cast<size_t>(l)];
+        bf16* dst_k = dataOut + static_cast<size_t>(l) * layer_elems;
+        bf16* dst_v = dst_k + static_cast<size_t>(keep) * row_elems;
+        const bf16* src_k = lk.k.data_as<bf16>();
+        const bf16* src_v = lk.v.data_as<bf16>();
+        last_ev = ctx.memcpy_d2h_async(dst_k, src_k + static_cast<size_t>(ring0) * row_elems,
+                                       static_cast<size_t>(first) * row_elems * sizeof(bf16));
+        last_ev = ctx.memcpy_d2h_async(dst_v, src_v + static_cast<size_t>(ring0) * row_elems,
+                                       static_cast<size_t>(first) * row_elems * sizeof(bf16));
+        have_ev = true;
+        if (second > 0) {
+            last_ev = ctx.memcpy_d2h_async(dst_k + static_cast<size_t>(first) * row_elems, src_k,
+                                           static_cast<size_t>(second) * row_elems * sizeof(bf16));
+            last_ev = ctx.memcpy_d2h_async(dst_v + static_cast<size_t>(first) * row_elems, src_v,
+                                           static_cast<size_t>(second) * row_elems * sizeof(bf16));
+        }
+    }
+    if (have_ev) last_ev.wait_and_throw();
+
+    const double ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    AILA_LOG_INFO("[Q4E PDTransfer] export_dflash2 len=%d range=[%d,%d) mb=%.2f ms=%.2f",
+                  hdr.prefix_len, start_pos, hdr.prefix_len,
+                  static_cast<double>(required) / (1024.0 * 1024.0), ms);
+    return required;
+}
+
+bool DFlash2DraftModel::ImportPdDraftState(
+    Context& ctx, State& state, const void* src, size_t size, int expectedTargetLength) {
+    if (!loaded_ || state.gpu_suspended || state.layers.size() != layers_.size() ||
+        state.kv_capacity <= 0 || !src || size < sizeof(PdDFlash2DraftHeader)) {
+        return false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    WaitPendingContextSync();
+    WaitPendingL0ContextSync();
+    ctx.synchronize();
+
+    PdDFlash2DraftHeader hdr{};
+    std::memcpy(&hdr, src, sizeof(hdr));
+    if (std::memcmp(hdr.magic, kPdDFlash2Magic, sizeof(kPdDFlash2Magic)) != 0 ||
+        hdr.version != kPdDFlash2Version) {
+        AILA_LOG_WARN("[Q4E PDTransfer] import_dflash2 rejected: magic/version mismatch");
+        return false;
+    }
+    if (hdr.prefix_len != expectedTargetLength || hdr.prefix_len <= 0 ||
+        hdr.num_layers != cfg_.num_hidden_layers ||
+        hdr.num_kv_heads != cfg_.num_key_value_heads ||
+        hdr.head_dim != cfg_.head_dim ||
+        hdr.count < 0 || hdr.count > state.kv_capacity ||
+        hdr.start_pos < 0 || hdr.start_pos + hdr.count != hdr.prefix_len ||
+        hdr.payload_bytes < sizeof(PdDFlash2DraftHeader) || hdr.payload_bytes > size) {
+        AILA_LOG_WARN("[Q4E PDTransfer] import_dflash2 rejected: geometry mismatch (len=%d expected=%d range=[%d,+%d) cap=%d)",
+                      hdr.prefix_len, expectedTargetLength, hdr.start_pos, hdr.count, state.kv_capacity);
+        return false;
+    }
+    if (hdr.count < hdr.prefix_len &&
+        !(cfg_.sliding_window > 0 && hdr.count >= cfg_.sliding_window)) {
+        AILA_LOG_WARN("[Q4E PDTransfer] import_dflash2 rejected: incomplete prefix without sliding window (count=%d len=%d sw=%d)",
+                      hdr.count, hdr.prefix_len, cfg_.sliding_window);
+        return false;
+    }
+
+    const int kv_dim = cfg_.num_key_value_heads * cfg_.head_dim;
+    const size_t row_elems = static_cast<size_t>(kv_dim);
+    const size_t layer_elems = 2u * static_cast<size_t>(hdr.count) * row_elems;
+    const size_t data_bytes = static_cast<size_t>(cfg_.num_hidden_layers) * layer_elems * sizeof(bf16);
+    if (sizeof(PdDFlash2DraftHeader) + data_bytes > hdr.payload_bytes ||
+        sizeof(PdDFlash2DraftHeader) + data_bytes > size) {
+        AILA_LOG_WARN("[Q4E PDTransfer] import_dflash2 rejected: truncated payload");
+        return false;
+    }
+
+    const bf16* dataIn = reinterpret_cast<const bf16*>(static_cast<const uint8_t*>(src) + sizeof(PdDFlash2DraftHeader));
+    if (hdr.count > 0) {
+        const int cap = state.kv_capacity;
+        const int ring0 = hdr.start_pos % cap;
+        const int first = std::min(hdr.count, cap - ring0);
+        const int second = hdr.count - first;
+        sycl::event last_ev{};
+        bool have_ev = false;
+        for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
+            auto& lk = state.layers[static_cast<size_t>(l)];
+            const bf16* src_k = dataIn + static_cast<size_t>(l) * layer_elems;
+            const bf16* src_v = src_k + static_cast<size_t>(hdr.count) * row_elems;
+            bf16* dst_k = lk.k.data_as<bf16>();
+            bf16* dst_v = lk.v.data_as<bf16>();
+            last_ev = ctx.memcpy_h2d_async(dst_k + static_cast<size_t>(ring0) * row_elems, src_k,
+                                           static_cast<size_t>(first) * row_elems * sizeof(bf16));
+            last_ev = ctx.memcpy_h2d_async(dst_v + static_cast<size_t>(ring0) * row_elems, src_v,
+                                           static_cast<size_t>(first) * row_elems * sizeof(bf16));
+            have_ev = true;
+            if (second > 0) {
+                last_ev = ctx.memcpy_h2d_async(dst_k, src_k + static_cast<size_t>(first) * row_elems,
+                                               static_cast<size_t>(second) * row_elems * sizeof(bf16));
+                last_ev = ctx.memcpy_h2d_async(dst_v, src_v + static_cast<size_t>(first) * row_elems,
+                                               static_cast<size_t>(second) * row_elems * sizeof(bf16));
+            }
+        }
+        if (have_ev) last_ev.wait_and_throw();
+    }
+
+    state.prefix_len = hdr.prefix_len;
+    state.snapshots.clear();
+    state.suspended_kv.clear();
+    state.suspended_start_pos = 0;
+    state.suspended_count = 0;
+    ++state.alloc_gen;
+    SaveSnapshot(ctx, state);
+
+    const double ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    AILA_LOG_INFO("[Q4E PDTransfer] import_dflash2 len=%d range=[%d,%d) mb=%.2f ms=%.2f ok=1",
+                  hdr.prefix_len, hdr.start_pos, hdr.prefix_len,
+                  static_cast<double>(sizeof(PdDFlash2DraftHeader) + data_bytes) / (1024.0 * 1024.0), ms);
+    return true;
+}
 
 void DFlash2DraftModel::SaveSnapshot(Context& ctx, State& state) {
     if (!loaded_ || state.gpu_suspended || state.prefix_len <= 0 ||
@@ -1232,24 +1480,38 @@ bool DFlash2DraftModel::TryAppendTargetContextL0(Context& ctx,
     auto& plan = *ctx_l0_plan_;
     const void* k0 = state.layers[0].k.data();
     const void* v0 = state.layers[0].v.data();
-    const bool key_match =
-        plan.state_id == state.state_id &&
-        plan.alloc_gen == state.alloc_gen &&
-        plan.state_k0 == k0 &&
-        plan.state_v0 == v0 &&
-        plan.kv_capacity == state.kv_capacity &&
-        plan.src_dev == static_cast<const void*>(target_hidden_concat_dev);
-    if (!key_match) {
-        plan.DestroyCommandLists();
-        plan.state_id = state.state_id;
-        plan.alloc_gen = state.alloc_gen;
-        plan.state_k0 = k0;
-        plan.state_v0 = v0;
-        plan.kv_capacity = state.kv_capacity;
-        plan.src_dev = static_cast<const void*>(target_hidden_concat_dev);
+    int slot = -1;
+    int empty_slot = -1;
+    int lru_slot = 0;
+    uint64_t lru_clock = UINT64_MAX;
+    for (int i = 0; i < CtxL0Plan::kMaxEntries; ++i) {
+        const auto& e = plan.entries[static_cast<size_t>(i)];
+        if (e.state_id == state.state_id &&
+            e.alloc_gen == state.alloc_gen &&
+            e.state_k0 == k0 &&
+            e.state_v0 == v0 &&
+            e.kv_capacity == state.kv_capacity &&
+            e.src_dev == static_cast<const void*>(target_hidden_concat_dev)) {
+            slot = i;
+            break;
+        }
+        if (e.state_id == 0 && empty_slot < 0) empty_slot = i;
+        if (e.last_used < lru_clock) { lru_clock = e.last_used; lru_slot = i; }
     }
-
-    ze_command_list_handle_t& cl = plan.cls[count - 1];
+    if (slot < 0) {
+        slot = (empty_slot >= 0) ? empty_slot : lru_slot;
+        auto& e = plan.entries[static_cast<size_t>(slot)];
+        plan.DestroyEntry(e);
+        e.state_id = state.state_id;
+        e.alloc_gen = state.alloc_gen;
+        e.state_k0 = k0;
+        e.state_v0 = v0;
+        e.kv_capacity = state.kv_capacity;
+        e.src_dev = static_cast<const void*>(target_hidden_concat_dev);
+    }
+    auto& entry = plan.entries[static_cast<size_t>(slot)];
+    entry.last_used = ++plan.use_clock;
+    ze_command_list_handle_t& cl = entry.cls[count - 1];
     if (!cl) {
         ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
         if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &cl) != ZE_RESULT_SUCCESS) {
@@ -1748,32 +2010,47 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
     const bool do_sample = (sample_params != nullptr && sample_params->do_sample && sample_params->rng != nullptr);
     const bool has_banned = (sample_params != nullptr && sample_params->banned_tokens != nullptr && !sample_params->banned_tokens->empty());
     const bool need_host_selector = (codebooks_on_host_ || do_sample || has_banned) && (pred_codebook_host_ != nullptr);
-    const bool cache_hit =
-        plan.cl != nullptr &&
-        plan.state_id == state.state_id &&
-        plan.alloc_gen == state.alloc_gen &&
-        plan.state_k0 == k0 &&
-        plan.state_v0 == v0 &&
-        plan.kv_capacity == state.kv_capacity &&
-        plan.lm_head.kind == lm_head.kind &&
-        plan.lm_head.weight_ptr == lm_head.weight_ptr &&
-        plan.lm_head.scale_ptr == lm_head.scale_ptr &&
-        plan.lm_head.weight_is_u8 == lm_head.weight_is_u8 &&
-        plan.lm_head.scale_is_bf16 == lm_head.scale_is_bf16 &&
-        plan.lm_head.group_size == lm_head.group_size &&
-        plan.logits_dev == logits_dev &&
-        plan.use_host_anchor == use_host_anchor &&
-        plan.mask_embeds_dev == (use_host_anchor ? static_cast<const void*>(mask_embeds_dev) : nullptr) &&
-        plan.block_embeds_dev_fallback == (!use_host_anchor ? static_cast<const void*>(block_embeds_dev_fallback) : nullptr) &&
-        plan.codebooks_on_host == need_host_selector;
-
+    const void* exp_mask = use_host_anchor ? static_cast<const void*>(mask_embeds_dev) : nullptr;
+    const void* exp_fallback = !use_host_anchor ? static_cast<const void*>(block_embeds_dev_fallback) : nullptr;
+    int slot = -1;
+    int empty_slot = -1;
+    int lru_slot = 0;
+    uint64_t lru_clock = UINT64_MAX;
+    for (int i = 0; i < DraftL0Plan::kMaxEntries; ++i) {
+        const auto& e = plan.entries[static_cast<size_t>(i)];
+        if (e.cl != nullptr &&
+            e.state_id == state.state_id &&
+            e.alloc_gen == state.alloc_gen &&
+            e.state_k0 == k0 &&
+            e.state_v0 == v0 &&
+            e.kv_capacity == state.kv_capacity &&
+            e.lm_head.kind == lm_head.kind &&
+            e.lm_head.weight_ptr == lm_head.weight_ptr &&
+            e.lm_head.scale_ptr == lm_head.scale_ptr &&
+            e.lm_head.weight_is_u8 == lm_head.weight_is_u8 &&
+            e.lm_head.scale_is_bf16 == lm_head.scale_is_bf16 &&
+            e.lm_head.group_size == lm_head.group_size &&
+            e.logits_dev == logits_dev &&
+            e.use_host_anchor == use_host_anchor &&
+            e.mask_embeds_dev == exp_mask &&
+            e.block_embeds_dev_fallback == exp_fallback &&
+            e.codebooks_on_host == need_host_selector) {
+            slot = i;
+            break;
+        }
+        if (e.cl == nullptr && empty_slot < 0) empty_slot = i;
+        if (e.last_used < lru_clock) { lru_clock = e.last_used; lru_slot = i; }
+    }
+    const bool cache_hit = (slot >= 0);
     if (!cache_hit) {
-        plan.DestroyCommandList();
+        slot = (empty_slot >= 0) ? empty_slot : lru_slot;
+        auto& entry = plan.entries[static_cast<size_t>(slot)];
+        plan.DestroyEntry(entry);
         ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
-        if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &plan.cl) != ZE_RESULT_SUCCESS) {
+        if (zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &entry.cl) != ZE_RESULT_SUCCESS) {
             return false;
         }
-        ze_command_list_handle_t cl = plan.cl;
+        ze_command_list_handle_t cl = entry.cl;
 
         auto barrier = [&]() {
             if (zeCommandListAppendBarrier(cl, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
@@ -2087,22 +2364,24 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
             }
         } catch (const std::exception& ex) {
             AILA_LOG_WARN("[DFlash2] Draft L0 graph build failed, falling back to eager SYCL: %s", ex.what());
-            plan.DestroyCommandList();
+            plan.DestroyEntry(entry);
             return false;
         }
 
-        plan.state_id = state.state_id;
-        plan.alloc_gen = state.alloc_gen;
-        plan.state_k0 = k0;
-        plan.state_v0 = v0;
-        plan.kv_capacity = state.kv_capacity;
-        plan.lm_head = lm_head;
-        plan.logits_dev = logits_dev;
-        plan.use_host_anchor = use_host_anchor;
-        plan.mask_embeds_dev = use_host_anchor ? static_cast<const void*>(mask_embeds_dev) : nullptr;
-        plan.block_embeds_dev_fallback = !use_host_anchor ? static_cast<const void*>(block_embeds_dev_fallback) : nullptr;
-        plan.codebooks_on_host = need_host_selector;
+        entry.state_id = state.state_id;
+        entry.alloc_gen = state.alloc_gen;
+        entry.state_k0 = k0;
+        entry.state_v0 = v0;
+        entry.kv_capacity = state.kv_capacity;
+        entry.lm_head = lm_head;
+        entry.logits_dev = logits_dev;
+        entry.use_host_anchor = use_host_anchor;
+        entry.mask_embeds_dev = exp_mask;
+        entry.block_embeds_dev_fallback = exp_fallback;
+        entry.codebooks_on_host = need_host_selector;
     }
+    auto& active_entry = plan.entries[static_cast<size_t>(slot)];
+    active_entry.last_used = ++plan.use_clock;
 
     // Ensure any prior SYCL AppendTargetContext writes to draft KV cache are visible to ze_compute_queue().
     WaitPendingContextSync();
@@ -2113,7 +2392,7 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
     }
 
     plan.events->reset(0);
-    if (zeCommandQueueExecuteCommandLists(actx.ze_compute_queue(), 1, &plan.cl, nullptr) != ZE_RESULT_SUCCESS) {
+    if (zeCommandQueueExecuteCommandLists(actx.ze_compute_queue(), 1, &active_entry.cl, nullptr) != ZE_RESULT_SUCCESS) {
         return false;
     }
     if (zeEventHostSynchronize(plan.events->event(0), UINT64_MAX) != ZE_RESULT_SUCCESS) {

@@ -639,7 +639,7 @@ std::optional<sycl::event> Qwen4ExpBnb4Backend::RunHyperConnection(
 Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
     Context& ctx, Session& session,
     const int* tokenIdsDevice, int count, bool lastTokenOnly,
-    const ForwardOptions& options) {
+    const ForwardOptions& options, bool run_pp_relay) {
     ValidateSession(session);
     last_l0_argmax_rows_ = 0;
     if (count <= 0) return buf_.logits;
@@ -691,12 +691,30 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         !CanCaptureInteriorCheckpoint(session, count, checkpoint_after))) {
         throw std::invalid_argument("Qwen4ExpBnb4Backend: interior checkpoint requires short dense prefill, two multi-token sides and two slots");
     }
-    if (count == 1 && lastTokenOnly && !dflash2_capture_.aux_hidden_concat_dev && TryForwardL0Decode(ctx, session, tokenIdsDevice, options, 1)) {
+    if (run_pp_relay && is_pipeline_head() && lastTokenOnly && !options.decode_verification &&
+        checkpoint_after == 0 && !options.capture_snapshot) {
+        int micro_chunk = aila::env::read_int_raw("AILA_PP_PREFILL_MICRO_CHUNK", -1);
+        if (micro_chunk < 0) {
+            // Adaptive XMX-friendly micro-chunk schedule calibrated on Dual-A770:
+            //   <=1024: single chunk (avoids small-tile XMX underutilization)
+            //   <=3072: 1024 (2-3 chunks)
+            //   <=6144: 2048 (2-3 chunks)
+            //   > 6144: 4096 (keeps >=128 tok/expert for LargeTile XMX while overlapping stages)
+            if (count <= 1024) micro_chunk = 0;
+            else if (count <= 3072) micro_chunk = 1024;
+            else if (count <= 6144) micro_chunk = 2048;
+            else micro_chunk = 4096;
+        }
+        if (micro_chunk > 0 && count > micro_chunk) {
+            return ForwardPrefillPipelined(ctx, session, tokenIdsDevice, count, options, micro_chunk);
+        }
+    }
+    if (count == 1 && lastTokenOnly && !dflash2_capture_.aux_hidden_concat_dev && TryForwardL0DecodeStage(ctx, session, tokenIdsDevice, options, 1)) {
         ++consecutive_b1_decode_steps_;
         return lastTokenLogits_;
     }
     if (count >= 2 && count <= 4 && !lastTokenOnly && options.decode_verification &&
-        TryForwardL0Decode(ctx, session, tokenIdsDevice, options, count)) {
+        TryForwardL0DecodeStage(ctx, session, tokenIdsDevice, options, count)) {
         consecutive_b1_decode_steps_ = 0;
         return lastTokenLogits_;
     }
@@ -719,11 +737,17 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         session.consecutive_no_miss_layers_ = 0;
     }
 
+    const int* ple_ids_ptr = nullptr;
+    bool reuse_ple = false;
+    bf16* hidden4_ptr = static_cast<bf16*>(buf_.hidden4.data());
+    const int h_size = hidden_size_;
+    const size_t hc_hidden_stride = static_cast<size_t>(4) * static_cast<size_t>(h_size);
+    if (stage_cfg_.is_first_stage()) {
     // 1. Embedding lookup + optional vision embedding override
     EmbedTokens(ctx, tokenIdsDevice, count, options.host_token_ids, &session, start_pos);
 
     // P0: Early PLE prepare pipeline (pure prepare + async DMA to double-buffered staging)
-    const int* ple_ids_ptr = embed_host_ids_;
+    ple_ids_ptr = embed_host_ids_;
     if (!embed_host_.valid()) {
         // The host ids were already copied into the pinned block by EmbedTokens;
         // only a device-id caller has to read them back.
@@ -734,7 +758,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         }
     }
     static const bool ple_lookahead = aila::env::read_flag("AILA_Q4E_PLE_ASYNC", true);
-    const bool reuse_ple = ple_lookahead && options.prefill_remaining >= 0 &&
+    reuse_ple = ple_lookahead && options.prefill_remaining >= 0 &&
         PleTicketEpochMatches(session, ple_next_ticket_) &&
         ple_next_ticket_.start_pos == start_pos && ple_next_ticket_.prev_tokens_in == session.ple_state_.prev_tokens &&
         ple_.MatchesInput(ple_next_ticket_, ple_ids_ptr, count);
@@ -761,9 +785,6 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
 
     // Repeat embedding 4x into hidden4: [count, 4 * hidden_size_]
     const bf16* embed_ptr = static_cast<const bf16*>(buf_.x.data());
-    bf16* hidden4_ptr = static_cast<bf16*>(buf_.hidden4.data());
-    const int h_size = hidden_size_;
-    const size_t hc_hidden_stride = static_cast<size_t>(4) * static_cast<size_t>(h_size);
 
     if (count == 1 && (h_size % 8 == 0)) {
         using vec8 = sycl::vec<bf16, 8>;
@@ -817,6 +838,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
             });
         });
     }
+    } // end is_first_stage()
 
     constexpr int kMaxTopK = 16; // moe_decode_* kernels capture at most 16 slots
     const int top_k = cfg_.num_experts_per_tok;
@@ -910,8 +932,9 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         if (!s_host_pinned) {
             ops::cpu::PinCurrentThreadToNonWorkerCores();
             s_host_pinned = true;
-            AILA_LOG_DEBUG("[Q4E HostThreadPin] pinned_non_worker_cores=1 worker_threads=%d physical_cores=%d",
-                          ops::cpu::ConfiguredTilePoolThreads(), ops::cpu::PhysicalCoreCount());
+            AILA_LOG_DEBUG("[Q4E HostThreadPin] pinned_non_worker_cores=1 worker_threads=%d physical_cores=%d p_cores=%d",
+                          ops::cpu::ConfiguredTilePoolThreads(), ops::cpu::PhysicalCoreCount(),
+                          ops::cpu::PerformanceCoreCount());
         }
     }
     cold_split_this_forward_ = cold_split_num_ > 0 && direct_arena_stage_ &&
@@ -1037,7 +1060,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
     static const bool s_qsa_block_native = aila::env::read_flag("AILA_QSA_BLOCK_NATIVE", true);
 
     // 2. 48 Transformer Layers
-    for (int L = 0; L < cfg_.num_hidden_layers; ++L) {
+    for (int L = stage_layer_begin(); L < stage_layer_end(); ++L) {
         auto& layer = layers_[L];
         auto& cache = session.layerCaches_[L];
         if (!s_dump_dir.empty() || s_stages || dev_trace ||
@@ -1210,7 +1233,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         // Top-k writes straight into pinned host memory; the event wait is the only readback.
         const auto t_topk = hsplit_begin();
         std::chrono::steady_clock::time_point t_route_split{};
-        if (s_profile && L == 0) t_route_split = std::chrono::steady_clock::now();
+        if (s_profile && L == stage_layer_begin()) t_route_split = std::chrono::steady_clock::now();
         sycl::event actual_route_event =
             (!decodeHcReferenceForTest_ && !gpuNf4Q8ReferenceForTest_ &&
              cfg_.num_experts == 512 && top_k >= 1 && top_k <= 16)
@@ -1226,7 +1249,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
                      ctx, static_cast<const bf16*>(buf_.router_scores.data()), nullptr,
                      router_host_ids_, router_host_weights_,
                      count, cfg_.num_experts, top_k, true));
-        if (s_profile && L == 0) {
+        if (s_profile && L == stage_layer_begin()) {
             const auto t_after_topk = std::chrono::steady_clock::now();
             AILA_LOG_DEBUG(
                 "[Q4E RouteSplit] count=%d topk_submit_us=%.1f classify_submit_us=0 (no epoch)",
@@ -1261,7 +1284,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         };
         auto wait_actual_route = [&] {
             const auto begin = prof_clock::now();
-            if (L == 0 && adaptive_cache_.HasPendingSwaps()) {
+            if (L == stage_layer_begin() && adaptive_cache_.HasPendingSwaps()) {
                 adaptive_cache_.CompletePendingSwaps();
             }
             actual_route_event.wait_and_throw();
@@ -1477,7 +1500,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         }
     }
 
-    if (options.need_logits) {
+    if (options.need_logits && stage_cfg_.is_last_stage()) {
         // 3. Final Hyper-Connection Mixer
         if (pending_mlp.pending)
             RunHyperConnectionCombined(ctx, mixer_, count, false, nullptr, nullptr, &pending_mlp);
@@ -1528,6 +1551,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         const int position = start_pos + checkpoint_after;
         const int ratio = std::max(1, cfg_.indexer_compress_ratio);
         for (size_t i = 0; i < layers_.size(); ++i) {
+            if (!owns_layer(static_cast<int>(i))) continue;
             if (!layers_[i].is_linear) {
                 interior->layers[i].num_compressed_blocks =
                     std::min(session.layerCaches_[i].num_compressed_blocks, position / ratio);
@@ -1744,7 +1768,257 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
                       static_cast<unsigned long long>(d_dequant),
                       static_cast<unsigned long long>(d_sync));
     }
+    // Pipeline Parallelism Head relay: transfer materialized hidden4 [count, 4*H] across follower stages
+    if (run_pp_relay && is_pipeline_head()) {
+        if (session.peer_sessions_.size() != pp_peers_.size()) {
+            throw std::runtime_error("Qwen4Exp PP: peer session count mismatch");
+        }
+        Context* cur_ctx = &ctx;
+        void* cur_hidden4 = buf_.hidden4.data();
+        const size_t h4_bytes = StageHidden4Bytes(count);
+
+        for (size_t p = 0; p < pp_peers_.size(); ++p) {
+            auto& peer = pp_peers_[p];
+            auto& peer_sess = *session.peer_sessions_[p];
+            peer.backend->EnsureStageHidden4Capacity(*peer.ctx, count);
+
+            aila::multigpu::TransferMeta meta{};
+            meta.rows = count;
+            meta.start_pos = start_pos;
+            meta.hidden_bytes = h4_bytes;
+            meta.sequence_id = static_cast<uint64_t>(start_pos);
+
+            pp_transport_->Send(static_cast<int>(p), 0u, *cur_ctx,
+                                cur_hidden4, h4_bytes, nullptr, 0, meta);
+            (void)pp_transport_->Recv(static_cast<int>(p), 0u, *peer.ctx,
+                                      peer.backend->StageHidden4Data(), h4_bytes, nullptr, 0);
+
+            ForwardOptions peer_opts = options;
+            peer_opts.host_token_ids = nullptr;
+            peer_opts.next_prefill_tokens = nullptr;
+            peer_opts.next_prefill_count = 0;
+            peer_opts.need_logits = options.need_logits && peer.backend->pipeline_stage_config().is_last_stage();
+
+            (void)peer.backend->ForwardFollowerStage(*peer.ctx, peer_sess, count, lastTokenOnly, peer_opts);
+            cur_ctx = peer.ctx.get();
+            cur_hidden4 = peer.backend->StageHidden4Data();
+        }
+
+        if (options.need_logits) {
+            auto& tail = pp_peers_.back();
+            const int logit_rows = lastTokenOnly ? 1 : count;
+            if (options.keep_logits_on_tail_stage) {
+                lastTokenLogits_ = Tensor::view(
+                    *tail.ctx, tail.backend->lastTokenLogits_.data(),
+                    {logit_rows, static_cast<int64_t>(cfg_.vocab_size)},
+                    tail.backend->lastTokenLogits_.dtype());
+            } else {
+                if (!buf_.logits.valid() || buf_.logits.shape(0) < logit_rows) {
+                    buf_.logits = Tensor::allocate(ctx, {logit_rows, cfg_.vocab_size}, aila::DType::bf16);
+                }
+                const size_t logit_bytes = static_cast<size_t>(logit_rows) * static_cast<size_t>(cfg_.vocab_size) * sizeof(bf16);
+                pp_transport_->CopyDeviceToDevice(
+                    *tail.ctx, tail.backend->lastTokenLogits_.data(),
+                    ctx, buf_.logits.data(), logit_bytes);
+                lastTokenLogits_ = Tensor::view(
+                    ctx, buf_.logits.data(),
+                    {logit_rows, static_cast<int64_t>(cfg_.vocab_size)}, buf_.logits.dtype());
+            }
+        }
+    }
     return options.need_logits ? lastTokenLogits_ : unusedLogits_;
+}
+
+Tensor& Qwen4ExpBnb4Backend::ForwardPrefillPipelined(
+    Context& ctx, Session& session,
+    const int* tokenIdsDevice, int count,
+    const ForwardOptions& options, int micro_chunk) {
+    if (session.peer_sessions_.size() != pp_peers_.size()) {
+        throw std::runtime_error("Qwen4Exp PP: peer session count mismatch");
+    }
+    const int num_chunks = (count + micro_chunk - 1) / micro_chunk;
+    const int base_start_pos = session.currentLength_;
+    ensure_runtime_buffers(ctx, micro_chunk);
+    for (size_t p = 0; p < pp_peers_.size(); ++p) {
+        pp_peers_[p].backend->EnsureStageHidden4Capacity(*pp_peers_[p].ctx, micro_chunk);
+    }
+
+    pp_transport_->ResetAbort();
+    const bool pp_prof = aila::env::read_flag("AILA_PP_PROFILE", false);
+    const auto pp_t0 = std::chrono::steady_clock::now();
+    auto pp_ms = [&]() -> double {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pp_t0).count();
+    };
+
+    auto make_chunk_opts = [&](int chunk_idx, int offset, int chunk_len, bool is_head, bool is_last) {
+        ForwardOptions co = options;
+        const bool is_final_chunk = (chunk_idx == num_chunks - 1);
+        const int tail_after_chunk = count - (offset + chunk_len);
+        co.host_token_ids = (is_head && options.host_token_ids) ? (options.host_token_ids + offset) : nullptr;
+        co.next_prefill_tokens = (is_head && is_final_chunk) ? options.next_prefill_tokens : nullptr;
+        co.next_prefill_count = (is_head && is_final_chunk) ? options.next_prefill_count : 0;
+        co.need_logits = is_final_chunk && options.need_logits;
+        co.prefill_remaining = (options.prefill_remaining >= 0)
+            ? (options.prefill_remaining + tail_after_chunk)
+            : (is_final_chunk ? options.prefill_remaining : tail_after_chunk);
+        co.defer_decode_trim = is_final_chunk ? options.defer_decode_trim : true;
+        co.snapshot_policy = is_final_chunk ? options.snapshot_policy : SnapshotPolicy::None;
+        co.checkpoint_after = 0;
+        co.capture_snapshot = false;
+        return co;
+    };
+
+    auto slice_dflash2_capture = [&](const DFlash2CaptureHook& base, int offset, int chunk_len) -> DFlash2CaptureHook {
+        DFlash2CaptureHook out{};
+        if (!base.aux_hidden_concat_dev || !base.capture_layer_indices || base.capture_layer_indices->empty()) {
+            return out;
+        }
+        const int total_cap_off = std::max(0, base.aux_row_offset);
+        const int cap_abs_begin = std::max(offset, total_cap_off);
+        const int chunk_end = offset + chunk_len;
+        if (cap_abs_begin >= chunk_end) {
+            return out;
+        }
+        const int dst_row_base = cap_abs_begin - total_cap_off;
+        if (dst_row_base >= base.aux_max_rows) {
+            return out;
+        }
+        const size_t row_stride = base.capture_layer_indices->size() * static_cast<size_t>(hidden_size_);
+        out.capture_layer_indices = base.capture_layer_indices;
+        out.aux_hidden_concat_dev = base.aux_hidden_concat_dev + static_cast<size_t>(dst_row_base) * row_stride;
+        out.aux_max_rows = base.aux_max_rows - dst_row_base;
+        out.aux_row_offset = cap_abs_begin - offset;
+        return out;
+    };
+
+    const DFlash2CaptureHook head_saved_df2 = dflash2_capture_;
+    std::vector<DFlash2CaptureHook> peer_saved_df2(pp_peers_.size());
+    for (size_t p = 0; p < pp_peers_.size(); ++p) {
+        peer_saved_df2[p] = pp_peers_[p].backend->dflash2_capture_;
+    }
+    struct RestoreDf2Guard {
+        Qwen4ExpBnb4Backend* head;
+        DFlash2CaptureHook head_cap;
+        std::vector<DFlash2CaptureHook>* peer_caps;
+        ~RestoreDf2Guard() {
+            head->dflash2_capture_ = head_cap;
+            for (size_t p = 0; p < head->pp_peers_.size() && p < peer_caps->size(); ++p) {
+                head->pp_peers_[p].backend->dflash2_capture_ = (*peer_caps)[p];
+            }
+        }
+    } restore_df2_guard{this, head_saved_df2, &peer_saved_df2};
+
+    // Launch concurrent follower stage workers (double-buffered across slots 0 and 1).
+    for (size_t p = 0; p < pp_peers_.size(); ++p) {
+        auto& peer = pp_peers_[p];
+        auto* peer_sess = session.peer_sessions_[p].get();
+        const bool is_last = peer.backend->pipeline_stage_config().is_last_stage();
+        const DFlash2CaptureHook saved_p_df2 = peer_saved_df2[p];
+        peer.worker->Submit([&, p, peer_sess, is_last, saved_p_df2]() {
+            auto& st = pp_peers_[p];
+            try {
+                for (int c = 0; c < num_chunks; ++c) {
+                    const int offset = c * micro_chunk;
+                    const int chunk_len = std::min(micro_chunk, count - offset);
+                    const uint32_t slot = static_cast<uint32_t>(c & 1);
+                    const size_t h4_bytes = StageHidden4Bytes(chunk_len);
+                    const double tr0 = pp_prof ? pp_ms() : 0.0;
+                    const auto meta = pp_transport_->Recv(
+                        static_cast<int>(p), slot, *st.ctx,
+                        st.backend->StageHidden4Data(), h4_bytes, nullptr, 0);
+                    const double tf0 = pp_prof ? pp_ms() : 0.0;
+                    ForwardOptions popts = make_chunk_opts(c, offset, chunk_len, false, is_last);
+                    st.backend->dflash2_capture_ = slice_dflash2_capture(saved_p_df2, offset, chunk_len);
+                    (void)st.backend->ForwardFollowerStage(*st.ctx, *peer_sess, chunk_len, true, popts);
+                    if (pp_prof) {
+                        st.ctx->synchronize();
+                        const double tf1 = pp_ms();
+                        AILA_LOG_INFO("[PP-Prof] Stage%zu chunk=%d/%d len=%d recv=[%.1f->%.1f]ms fwd=[%.1f->%.1f]ms (dur=%.1fms)",
+                                      p + 1, c, num_chunks, chunk_len, tr0, tf0, tf0, tf1, tf1 - tf0);
+                    }
+                    if (p + 1 < pp_peers_.size()) {
+                        pp_transport_->Send(
+                            static_cast<int>(p + 1), slot, *st.ctx,
+                            st.backend->StageHidden4Data(), h4_bytes, nullptr, 0, meta);
+                    } else if (pp_tail_hidden4_hook_) {
+                        pp_tail_hidden4_hook_(offset, chunk_len, c == num_chunks - 1);
+                    }
+                }
+            } catch (...) {
+                pp_transport_->Abort("ForwardPrefillPipelined error");
+                throw;
+            }
+        });
+    }
+
+    // Run Stage 0 micro-chunks on caller thread, overlapping Stage 0(c+1) with Stage 1(c).
+    std::exception_ptr first_error;
+    try {
+        for (int c = 0; c < num_chunks; ++c) {
+            const int offset = c * micro_chunk;
+            const int chunk_len = std::min(micro_chunk, count - offset);
+            const uint32_t slot = static_cast<uint32_t>(c & 1);
+            const size_t h4_bytes = StageHidden4Bytes(chunk_len);
+            const double ts0 = pp_prof ? pp_ms() : 0.0;
+            ForwardOptions c0_opts = make_chunk_opts(c, offset, chunk_len, true, false);
+            const int* dev_ids_c = tokenIdsDevice ? (tokenIdsDevice + offset) : nullptr;
+            dflash2_capture_ = slice_dflash2_capture(head_saved_df2, offset, chunk_len);
+            (void)ForwardImpl(ctx, session, dev_ids_c, chunk_len, true, c0_opts, /*run_pp_relay=*/false);
+            const double tsend0 = pp_prof ? pp_ms() : 0.0;
+
+            aila::multigpu::TransferMeta meta{};
+            meta.rows = chunk_len;
+            meta.start_pos = base_start_pos + offset;
+            meta.hidden_bytes = h4_bytes;
+            meta.sequence_id = static_cast<uint64_t>(base_start_pos + offset);
+            pp_transport_->Send(0, slot, ctx, buf_.hidden4.data(), h4_bytes, nullptr, 0, meta);
+            if (pp_prof) {
+                const double tsend1 = pp_ms();
+                AILA_LOG_INFO("[PP-Prof] Stage0 chunk=%d/%d len=%d fwd_submit=[%.1f->%.1f]ms send_sync=[%.1f->%.1f]ms (total=%.1fms)",
+                              c, num_chunks, chunk_len, ts0, tsend0, tsend0, tsend1, tsend1 - ts0);
+            }
+        }
+    } catch (...) {
+        first_error = std::current_exception();
+        pp_transport_->Abort("ForwardPrefillPipelined error");
+    }
+
+    for (auto& peer : pp_peers_) {
+        std::exception_ptr perr = peer.worker->Wait();
+        if (!first_error && perr) first_error = perr;
+    }
+    if (first_error) {
+        pp_transport_->ResetAbort();
+        std::rethrow_exception(first_error);
+    }
+
+    if (options.need_logits) {
+        auto& tail = pp_peers_.back();
+        if (options.keep_logits_on_tail_stage) {
+            lastTokenLogits_ = Tensor::view(
+                *tail.ctx, tail.backend->lastTokenLogits_.data(),
+                {1, static_cast<int64_t>(cfg_.vocab_size)},
+                tail.backend->lastTokenLogits_.dtype());
+        } else {
+            if (!buf_.logits.valid() || buf_.logits.shape(0) < 1) {
+                buf_.logits = Tensor::allocate(ctx, {1, cfg_.vocab_size}, aila::DType::bf16);
+            }
+            const size_t logit_bytes = static_cast<size_t>(cfg_.vocab_size) * sizeof(bf16);
+            pp_transport_->CopyDeviceToDevice(
+                *tail.ctx, tail.backend->lastTokenLogits_.data(),
+                ctx, buf_.logits.data(), logit_bytes);
+            lastTokenLogits_ = Tensor::view(
+                ctx, buf_.logits.data(),
+                {1, static_cast<int64_t>(cfg_.vocab_size)}, buf_.logits.dtype());
+        }
+    }
+    return options.need_logits ? lastTokenLogits_ : unusedLogits_;
+}
+
+Tensor& Qwen4ExpBnb4Backend::ForwardFollowerStage(
+    Context& ctx, Session& session, int count, bool lastTokenOnly,
+    const ForwardOptions& options) {
+    return ForwardImpl(ctx, session, nullptr, count, lastTokenOnly, options, /*run_pp_relay=*/false);
 }
 
 Tensor& Qwen4ExpBnb4Backend::Forward(

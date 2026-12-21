@@ -29,6 +29,7 @@ enum class Method {
     WorkerSetLogLevel,
     WorkerMemoryQuery,
     SessionVisionEncode, SessionVisionApply,
+    SessionExportState, SessionImportState, SessionReleaseTransfer,
 };
 enum class ObjectType { Model, Session, Request };
 enum class RequestStatus { Queued, Prefill, Decode, Finalizing, Completed, Cancelled, Failed };
@@ -122,6 +123,15 @@ inline constexpr uint64_t kExtendedMaxOutstandingTokens =
     4ULL * (kExtendedMaxPromptTokens + kExtendedMaxGeneratedTokensV2);
 inline constexpr uint64_t kExtendedMaxIngressBytes = 32ULL * 1024 * 1024;
 Limits extended_context_limits() noexcept;
+// Optional extended_sessions_v1 raises concurrent session and active-request
+// ceilings to 8 (e.g. dual-GPU PP 4+4 micro-batch Ping-Pong) and scales the
+// aggregate outstanding token ceiling accordingly.
+inline constexpr std::string_view kExtendedSessionsCapability = "extended_sessions_v1";
+inline constexpr uint32_t kExtendedMaxSessions = 8;
+inline constexpr uint32_t kExtendedMaxActiveRequests = 8;
+inline constexpr uint64_t kExtendedSessionsMaxOutstandingTokens =
+    8ULL * (kExtendedMaxPromptTokens + kExtendedMaxGeneratedTokensV2);
+Limits extended_sessions_limits() noexcept;
 // Elementwise maximum of every optional-extension ceiling. This is the exact
 // absolute bound that admits extended_generation_v1 and extended_context_v1
 // alone or in combination; no single field is widened beyond its own design.
@@ -254,6 +264,8 @@ struct Command {
     uint64_t sessionId = 0;
     uint32_t contextLength = 0; // session.truncate target; reply may restore an earlier checkpoint.
     std::vector<std::string> imagePaths; // Optional vision_chat_v1: session.vision_encode input paths.
+    std::string transferKey; // Optional session_state_transfer_v1: named shared memory key.
+    uint64_t transferBytes = 0; // Optional session_state_transfer_v1: shared memory payload size.
     uint64_t inferenceId = 0;
     uint32_t prefillChunkSize = 512;
     std::vector<int32_t> promptIds;
@@ -312,6 +324,11 @@ struct VisionEncodeInfo {
     int32_t imageTokenId = -1;
     std::vector<VisionSegmentMeta> segments;
 };
+struct StateTransferInfo {
+    SessionInfo session;
+    std::string transferKey;
+    uint64_t transferBytes = 0;
+};
 struct RequestInfo {
     Summary summary;
     uint64_t bufferedTokens = 0;
@@ -358,6 +375,7 @@ struct Response {
     ModelInfo model;
     SessionInfo session;
     VisionEncodeInfo vision;
+    StateTransferInfo stateTransfer;
     RequestInfo request;
     bool cancelRequested = false;
     uint64_t acknowledgedSequence = 0;

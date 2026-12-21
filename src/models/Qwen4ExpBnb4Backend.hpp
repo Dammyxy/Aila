@@ -10,6 +10,8 @@
 #include "../ops/Ops.hpp"
 #include "../ops/QsaKvStreamOps.hpp"
 #include "../core/Tensor.hpp"
+#include "../core/InterGpuTransport.hpp"
+#include "../utils/SafeTensors.hpp"
 #include "Qwen4ExpExpertExecutor.hpp"
 #include "Qwen4ExpHostArena.hpp"
 #include "Qwen4ExpAdaptiveCache.hpp"
@@ -20,10 +22,15 @@
 
 #include <cstddef>
 #include <array>
+#include <condition_variable>
 #include <cstdint>
+#include <exception>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -278,6 +285,7 @@ public:
         Session& operator=(Session&&) = delete;
 
         int CurrentLength() const { return currentLength_; }
+        int PipelineTailLength() const noexcept { return (!peer_sessions_.empty() && peer_sessions_.back()) ? peer_sessions_.back()->CurrentLength() : currentLength_; }
         int Capacity() const { return capacity_; }
         uint64_t session_instance_id() const { return session_instance_id_; }
         uint64_t generation() const { return generation_; }
@@ -342,7 +350,9 @@ public:
                 int kvStreamResidentTokens = 0,
                 int numLayers = 48,
                 int linearValueHeads = 48,
-                int linearConvChannels = 10240);
+                int linearConvChannels = 10240,
+                int layerBegin = 0,
+                int layerEnd = -1);
 
         Context* context_ = nullptr;
         std::shared_ptr<const SessionOwner> owner_;
@@ -377,8 +387,61 @@ public:
         std::vector<int> embeddingOverridePositions_;
         std::vector<sycl::ext::oneapi::bfloat16> embeddingOverrideValues_;
         int embeddingOverrideHiddenSize_ = 0;
-        std::array<std::unique_ptr<Qwen4ExpL0DecodePlan>, 4> l0_decode_plans_;
+        static constexpr int kL0DecodePlanWays = 2;
+        std::array<std::array<std::unique_ptr<Qwen4ExpL0DecodePlan>, kL0DecodePlanWays>, 4> l0_decode_plans_;
+        std::array<int, 4> l0_decode_plan_next_evict_{};
+        // Follower stage sessions when this backend is a pipeline head (size == pp_peers_.size()).
+        std::vector<std::unique_ptr<Session>> peer_sessions_;
     };
+
+    struct PipelineStageConfig {
+        int stage_id = 0;
+        int stage_count = 1;
+        int layer_begin = 0;
+        int layer_end = -1; // -1 => cfg_.num_hidden_layers
+        int vram_share_divisor = 1; // >1 when multiple virtual stages share 1 physical GPU
+        bool is_first_stage() const noexcept { return stage_id == 0; }
+        bool is_last_stage() const noexcept { return stage_id + 1 >= stage_count; }
+        bool is_pipeline() const noexcept { return stage_count > 1; }
+    };
+
+    void SetPipelineStageConfig(const PipelineStageConfig& cfg) { stage_cfg_ = cfg; }
+    void SetSharedEmbedHost(const HostTensorView& view) noexcept { embed_host_ = view; }
+    void SetPpTailHidden4Hook(std::function<void(int, int, bool)> hook) {
+        pp_tail_hidden4_hook_ = std::move(hook);
+    }
+    const PipelineStageConfig& pipeline_stage_config() const noexcept { return stage_cfg_; }
+    bool is_pipeline_head() const noexcept { return !pp_peers_.empty(); }
+    bool SupportsPipelinePingPong() const noexcept { return pp_peers_.size() == 1 && pp_transport_ != nullptr; }
+    Context& PipelineTailContext() { return *pp_peers_.back().ctx; }
+    void SubmitPipelineTailTask(std::function<void()> fn) { pp_peers_.back().worker->Submit(std::move(fn)); }
+    std::exception_ptr WaitPipelineTailTask() { return pp_peers_.back().worker->Wait(); }
+    void ForwardDecodeStage0(Context& ctx, const std::vector<Session*>& sessions,
+                             const int* tokenIdsDevice, const int* hostTokenIds, uint32_t slot);
+    Tensor& ForwardDecodeStageTail(const std::vector<Session*>& sessions, uint32_t slot,
+                                   int* outL0ArgmaxRows = nullptr,
+                                   std::array<aurex::ArgmaxMarginResult, 4>* outL0Argmax = nullptr);
+    void ForwardVerifyStage0(Context& ctx, Session& session,
+                             const int* tokenIdsDevice, const int* hostTokenIds,
+                             int count, uint32_t slot,
+                             const void* stageAuxSrcDev = nullptr, size_t stageAuxBytes = 0);
+    Tensor& ForwardVerifyStageTail(Session& headSession, int count, uint32_t slot,
+                                   void* tailAuxDstDev = nullptr, size_t tailAuxCap = 0,
+                                   int* outL0ArgmaxRows = nullptr,
+                                   std::array<aurex::ArgmaxMarginResult, 4>* outL0Argmax = nullptr);
+    bool is_pipeline_stage() const noexcept { return stage_cfg_.is_pipeline(); }
+    int pipeline_stage_count() const noexcept { return stage_cfg_.stage_count; }
+    int stage_layer_begin() const noexcept {
+        return std::clamp(stage_cfg_.layer_begin, 0, cfg_.num_hidden_layers);
+    }
+    int stage_layer_end() const noexcept {
+        return stage_cfg_.layer_end < 0
+            ? cfg_.num_hidden_layers
+            : std::clamp(stage_cfg_.layer_end, stage_layer_begin(), cfg_.num_hidden_layers);
+    }
+    bool owns_layer(int layer_idx) const noexcept {
+        return layer_idx >= stage_layer_begin() && layer_idx < stage_layer_end();
+    }
 
     Qwen4ExpBnb4Backend();
     ~Qwen4ExpBnb4Backend() override;
@@ -410,6 +473,15 @@ public:
     int ResolvedKvResidentTokens() const noexcept {
         return resolved_kv_resident_tokens_;
     }
+    void SetResolvedKvResidentTokens(int tokens) noexcept {
+        resolved_kv_resident_tokens_ = tokens;
+    }
+    void SetRequestedResidentSessions(size_t count) noexcept {
+        requested_resident_sessions_ = count > 1 ? count : 1;
+    }
+    size_t ReservedResidentSessions() const noexcept {
+        return reserved_resident_sessions_;
+    }
     void TrimDecodeRuntimeBuffers(Context& ctx);
     void CommitStreamedIndexerTail(Context& ctx, Session& session, int prevLen, int committedLen);
 
@@ -417,18 +489,43 @@ public:
     bool SupportsDecodeBatch() const noexcept { return true; }
     Tensor& ForwardDecodeBatch(Context& ctx, const std::vector<Session*>& sessions,
                                const int* tokenIdsDevice,
-                               const int* hostTokenIds = nullptr);
+                               const int* hostTokenIds = nullptr,
+                               bool skipLogitsD2DIfL0Argmax = false);
     Tensor& Forward(Context& ctx, Session& session,
                     const int* tokenIdsDevice, int count,
                     const ForwardOptions& options = {});
     Tensor& ForwardLegacyLogits(Context& ctx, Session& session,
                                 const int* tokenIdsDevice, int count);
     void Reset(Session& session);
+    void InvalidateBatchL0PlansForSession(uint64_t session_id) noexcept;
     int Truncate(Session& session, int newLength);
     bool SuspendSession(Context& ctx, Session& session);
     void ResumeSession(Context& ctx, Session& session);
+    static constexpr uint32_t kPdFlagHasMtpDraft     = 1u << 0;
+    static constexpr uint32_t kPdFlagHasDFlash2Draft = 1u << 1;
+
+    static void PatchExportedStateHeader(void* dst, size_t totalBytes, uint32_t extraFlags, uint64_t draftBytes);
+    size_t EstimateStateTransferBytes(const Session& session) const;
+    size_t ExportSessionState(Context& ctx, Session& session, void* dst, size_t capacity);
+    void ImportSessionState(Context& ctx, Session& session, const void* src, size_t size,
+                            size_t* outBaseBytesConsumed = nullptr,
+                            uint32_t* outHeaderFlags = nullptr,
+                            uint64_t* outDraftBytes = nullptr);
     void PrepareDecodeVerification(Context& ctx);
     void WarmupPrefillKernels(Context& ctx);
+    void EnsureStageHidden4Capacity(Context& ctx, int count);
+    void* StageHidden4Data() noexcept { return buf_.hidden4.valid() ? buf_.hidden4.data() : nullptr; }
+    size_t StageHidden4Bytes(int count) const noexcept {
+        return static_cast<size_t>(std::max(0, count)) * 4u * static_cast<size_t>(hidden_size_) * sizeof(sycl::ext::oneapi::bfloat16);
+    }
+    Tensor& ForwardFollowerStage(Context& ctx, Session& session, int count, bool lastTokenOnly,
+                                 const ForwardOptions& options);
+    Tensor& ForwardDecodeBatchFollowerStage(Context& ctx, const std::vector<Session*>& sessions);
+    bool TryForwardL0DecodeStage(Context& ctx, Session& session, const int* tokenIdsDevice,
+                                 const ForwardOptions& options, int count);
+    bool TryForwardL0BatchDecodeStage(Context& ctx, const std::vector<Session*>& sessions,
+                                      const int* tokenIdsDevice, const int* hostTokenIds,
+                                      bool skipLogitsD2DIfL0Argmax = false);
     bool ConsumeLastL0Argmax(int* outToken) {
         if (last_l0_argmax_rows_ == 1) {
             const auto& lr = last_l0_argmax_[0];
@@ -607,7 +704,10 @@ private:
     };
     Tensor& ForwardImpl(Context& ctx, Session& session,
                         const int* tokenIdsDevice, int count, bool lastTokenOnly,
-                        const ForwardOptions& options);
+                        const ForwardOptions& options, bool run_pp_relay = true);
+    Tensor& ForwardPrefillPipelined(Context& ctx, Session& session,
+                                    const int* tokenIdsDevice, int count,
+                                    const ForwardOptions& options, int micro_chunk);
     sycl::event RunCompactExpertDown(Context& ctx, int first, int acts,
         int pairs, int quads, const sycl::event& ready);
     void RunAttentionLayerTile(Context& ctx, Session& session, int layer,
@@ -649,6 +749,9 @@ private:
         int aux_row_offset = 0;
         bf16* linear_inputs_dev = nullptr;
         int linear_inputs_stride = 0;
+        // True when the caller (DFlash2Runtime) captures and restores indexer_k[0..2] tail
+        // on rollback for this stage even if this stage owns 0 DFlash2 tap layers.
+        bool indexer_tail_rollback_safe = false;
     };
     DFlash2CaptureHook dflash2_capture_{};
     friend class InferenceEngine;
@@ -740,6 +843,8 @@ private:
     std::array<double, 5> component_profile_ms_for_test_{};
     int qsa_query_tile_ = 64;
     int resolved_kv_resident_tokens_ = 0;
+    size_t requested_resident_sessions_ = 1;
+    size_t reserved_resident_sessions_ = 1;
 
     Context* context_ = nullptr;
     std::shared_ptr<const SessionOwner> sessionOwner_;
@@ -752,6 +857,7 @@ private:
     Qwen4ExpPle ple_;
     PleTicket ple_ticket_;
     PleTicket ple_next_ticket_;
+    Tensor pd_pinned_staging_;
     aila::Qwen4ExpExpertExecutor expert_executor_;
     aila::Qwen4ExpHostArena host_arena_;
     aila::Qwen4ExpAdaptiveCache adaptive_cache_;
@@ -786,14 +892,13 @@ private:
     void (*resident_probe_)(void*,Qwen4ExpBnb4Backend&,int) = nullptr;
     sycl::event RunResidentDecode(Context& ctx, int layer, bool fuse_shared, int count,
                                   bool verify_rows = false);
-    bool BuildL0DecodePlan(Context& ctx, Session& session, int rows = 1, bool sparse_phase = false);
+    bool BuildL0DecodePlan(Context& ctx, Session& session, int rows = 1, bool sparse_phase = false, int plan_way = 0);
     bool TryForwardL0Decode(Context& ctx, Session& session, const int* tokenIdsDevice,
                             const ForwardOptions& options, int count = 1);
     bool BuildL0BatchDecodePlan(Context& ctx, const std::vector<Session*>& sessions,
                                 uint32_t sparse_mask, size_t slot_idx);
     bool TryForwardL0BatchDecode(Context& ctx, const std::vector<Session*>& sessions,
                                  const int* tokenIdsDevice, const int* hostTokenIds);
-    void InvalidateBatchL0PlansForSession(uint64_t session_id) noexcept;
     static constexpr size_t kMaxBatchL0Plans = 8;
     std::array<std::unique_ptr<Qwen4ExpL0DecodePlan>, kMaxBatchL0Plans> l0_batch_decode_plans_;
     uint64_t l0_batch_plan_tick_ = 0;
@@ -804,6 +909,84 @@ private:
     int last_l0_argmax_rows_ = 0;
     std::array<aurex::ArgmaxMarginResult, 4> last_l0_argmax_{};
     bool mtp_sycl_idle_for_l0_ = false;
+
+    // Pipeline Parallelism (PP) stage configuration & head-stage peer orchestration.
+    // Declaration order guarantees destruction: pp_transport_ -> pp_peers_ (worker -> backend -> weights -> ctx).
+    PipelineStageConfig stage_cfg_{};
+    struct StageWorker {
+        std::mutex mu;
+        std::condition_variable cv_work;
+        std::condition_variable cv_done;
+        std::function<void()> task;
+        std::exception_ptr error;
+        bool busy = false;
+        bool stop = false;
+        std::thread th;
+
+        StageWorker() : th([this] { RunLoop(); }) {}
+        StageWorker(const StageWorker&) = delete;
+        StageWorker& operator=(const StageWorker&) = delete;
+        ~StageWorker() {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                stop = true;
+            }
+            cv_work.notify_one();
+            if (th.joinable()) th.join();
+        }
+
+        void RunLoop() {
+            for (;;) {
+                std::function<void()> fn;
+                {
+                    std::unique_lock<std::mutex> lock(mu);
+                    cv_work.wait(lock, [this] { return stop || busy; });
+                    if (stop && !busy) return;
+                    fn = std::move(task);
+                }
+                std::exception_ptr caught;
+                try {
+                    if (fn) fn();
+                } catch (...) {
+                    caught = std::current_exception();
+                }
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    error = caught;
+                    busy = false;
+                }
+                cv_done.notify_one();
+            }
+        }
+
+        void Submit(std::function<void()> fn) {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                task = std::move(fn);
+                error = nullptr;
+                busy = true;
+            }
+            cv_work.notify_one();
+        }
+
+        std::exception_ptr Wait() {
+            std::unique_lock<std::mutex> lock(mu);
+            cv_done.wait(lock, [this] { return !busy; });
+            std::exception_ptr out = error;
+            error = nullptr;
+            return out;
+        }
+    };
+    struct PeerStage {
+        std::unique_ptr<Context> ctx;
+        ModelWeights weights;
+        std::unique_ptr<Qwen4ExpBnb4Backend> backend;
+        std::unique_ptr<StageWorker> worker;
+        int device_index = 0;
+    };
+    std::vector<PeerStage> pp_peers_;
+    std::unique_ptr<aila::multigpu::InterGpuTransport> pp_transport_;
+    std::function<void(int, int, bool)> pp_tail_hidden4_hook_;
 
     Tensor* embed_weight_ = nullptr; // resident copy, only when AILA_Q4E_HOST_EMBED=0
     // Otherwise rows are gathered from the mmap per forward: decode needs one 5 KB row, and the

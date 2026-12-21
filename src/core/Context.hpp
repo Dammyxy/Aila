@@ -2,6 +2,10 @@
 
 #include <sycl/sycl.hpp>
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <utility>
+#include <vector>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -14,8 +18,12 @@
 #include "memory/AllocationBudget.hpp"
 #include "memory/LargePages.hpp"
 #include "core/AsyncErrorState.hpp"
+#include "core/GpuTopologyGuard.hpp"
 #include "core/ExecutionTrace.hpp"
 #include "core/UncachedHostAllocation.hpp"
+#ifdef __linux__
+#include "utils/DxgiMemory.hpp"
+#endif
 #include "utils/EnvUtils.hpp"
 
 // ============================================================
@@ -44,6 +52,335 @@ public:
         TraceScope stage(trace_, TraceStage::ContextInitialize);
         stage.Complete();
         CheckTrace();
+    }
+
+    // Multi-GPU / pipeline stage constructor sharing an explicit sycl::context
+    // across devices on the same Level Zero driver (or virtual stages on 1 GPU).
+    Context(const sycl::context& shared_ctx, const sycl::device& dev,
+            Trace* trace = nullptr, bool enableProfiling = false)
+        : trace_(trace), async_errors_(std::make_shared<aila::AsyncErrorState>()),
+          q_(shared_ctx, dev,
+             [errors = async_errors_](sycl::exception_list exceptions) noexcept {
+                 for (const auto& error : exceptions) errors->Record(error);
+             },
+             enableProfiling
+                 ? sycl::property_list{sycl::property::queue::in_order(),
+                                       sycl::property::queue::enable_profiling()}
+                 : sycl::property_list{sycl::property::queue::in_order()}) {
+        TraceScope stage(trace_, TraceStage::ContextInitialize);
+        stage.Complete();
+        CheckTrace();
+    }
+
+    struct GpuDeviceInfo {
+        int index = -1;
+        sycl::device device;
+        std::string name;
+        uint32_t vendor_id = 0;
+        uint32_t device_id = 0;
+        uint64_t global_mem_bytes = 0;
+        bool integrated = false;
+        int driver_index = -1;
+        aila::multigpu::GpuArch arch = aila::multigpu::GpuArch::Unknown;
+        bool has_luid = false;
+        std::array<uint8_t, 8> luid{};
+
+        aila::multigpu::GpuDeviceProfile to_profile() const {
+            aila::multigpu::GpuDeviceProfile p{};
+            p.l0_index = index;
+            p.vendor_id = vendor_id;
+            p.device_id = device_id;
+            p.vram_bytes = global_mem_bytes;
+            p.integrated = integrated;
+            p.driver_index = driver_index;
+            p.name = name;
+            p.arch = arch;
+            return p;
+        }
+    };
+
+    static void query_device_pci_ids(const sycl::device& dev, uint32_t& out_vendor, uint32_t& out_device) noexcept {
+        out_vendor = 0;
+        out_device = 0;
+#if defined(AILA_HAS_LEVEL_ZERO)
+        try {
+            if (dev.get_backend() == sycl::backend::ext_oneapi_level_zero) {
+                const ze_device_handle_t ze_dev =
+                    sycl::get_native<sycl::backend::ext_oneapi_level_zero>(dev);
+                if (ze_dev) {
+                    ze_device_properties_t props{};
+                    props.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+                    if (zeDeviceGetProperties(ze_dev, &props) == ZE_RESULT_SUCCESS) {
+                        out_vendor = props.vendorId;
+                        out_device = props.deviceId;
+                        return;
+                    }
+                }
+            }
+        } catch (...) {}
+#endif
+        try { out_vendor = dev.get_info<sycl::info::device::vendor_id>(); } catch (...) {}
+    }
+
+    static bool query_device_luid(const sycl::device& dev, std::array<uint8_t, 8>& out_luid) noexcept {
+        out_luid.fill(0);
+#if defined(AILA_HAS_LEVEL_ZERO)
+        try {
+            if (dev.get_backend() != sycl::backend::ext_oneapi_level_zero) return false;
+            const ze_device_handle_t ze_dev =
+                sycl::get_native<sycl::backend::ext_oneapi_level_zero>(dev);
+            if (!ze_dev) return false;
+            ze_device_luid_ext_properties_t luid_props{};
+            luid_props.stype = ZE_STRUCTURE_TYPE_DEVICE_LUID_EXT_PROPERTIES;
+            ze_device_properties_t props{};
+            props.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+            props.pNext = &luid_props;
+            if (zeDeviceGetProperties(ze_dev, &props) == ZE_RESULT_SUCCESS &&
+                luid_props.nodeMask != 0) {
+                std::memcpy(out_luid.data(), luid_props.luid.id, out_luid.size());
+                return true;
+            }
+        } catch (...) {}
+#else
+        (void)dev;
+#endif
+        return false;
+    }
+
+    bool query_device_luid(std::array<uint8_t, 8>& out_luid) const noexcept {
+        return query_device_luid(q_.get_device(), out_luid);
+    }
+
+    static bool is_integrated_gpu(const sycl::device& dev) noexcept {
+#if defined(AILA_HAS_LEVEL_ZERO)
+        try {
+            if (dev.get_backend() == sycl::backend::ext_oneapi_level_zero) {
+                const ze_device_handle_t ze_dev =
+                    sycl::get_native<sycl::backend::ext_oneapi_level_zero>(dev);
+                if (ze_dev) {
+                    ze_device_properties_t props{};
+                    props.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+                    if (zeDeviceGetProperties(ze_dev, &props) == ZE_RESULT_SUCCESS) {
+                        return (props.flags & ZE_DEVICE_PROPERTY_FLAG_INTEGRATED) != 0;
+                    }
+                }
+            }
+        } catch (...) {}
+#endif
+        return false;
+    }
+
+    // Enumerates Level Zero GPU devices (or all SYCL GPUs if Level Zero unavailable).
+    // Indices always follow the raw Level Zero enumeration order (matching sycl-ls,
+    // ONEAPI_DEVICE_SELECTOR=level_zero:<idx>, and AilaMultiGpuProbe).
+    static std::vector<GpuDeviceInfo> enumerate_gpu_devices(bool discrete_only = false) {
+        aila::env::ensure_sycl_runtime_initialized();
+#ifdef __linux__
+        aila::EnsureLocalVramMonitorInitialized();
+#endif
+        std::vector<GpuDeviceInfo> l0_gpus;
+        std::vector<GpuDeviceInfo> fallback_gpus;
+        int l0_driver_idx = 0;
+        int fb_driver_idx = 0;
+        for (const auto& plat : sycl::platform::get_platforms()) {
+            const bool is_l0 = (plat.get_backend() == sycl::backend::ext_oneapi_level_zero);
+            const auto devs = plat.get_devices(sycl::info::device_type::gpu);
+            if (devs.empty()) continue;
+            const int drv_idx = is_l0 ? l0_driver_idx++ : fb_driver_idx++;
+            for (const auto& dev : devs) {
+                GpuDeviceInfo info{};
+                info.device = dev;
+                info.driver_index = drv_idx;
+                try { info.name = dev.get_info<sycl::info::device::name>(); } catch (...) {}
+                try { info.global_mem_bytes = dev.get_info<sycl::info::device::global_mem_size>(); } catch (...) {}
+                query_device_pci_ids(dev, info.vendor_id, info.device_id);
+                info.integrated = is_integrated_gpu(dev);
+                info.arch = aila::multigpu::ClassifyGpuArch(info.vendor_id, info.device_id, info.integrated);
+                info.has_luid = query_device_luid(dev, info.luid);
+                if (is_l0) l0_gpus.push_back(std::move(info));
+                else fallback_gpus.push_back(std::move(info));
+            }
+        }
+        auto& pool = !l0_gpus.empty() ? l0_gpus : fallback_gpus;
+        for (size_t i = 0; i < pool.size(); ++i) {
+            pool[i].index = static_cast<int>(i);
+        }
+        if (!discrete_only) return pool;
+        std::vector<GpuDeviceInfo> result;
+        for (const auto& g : pool) {
+            if (!g.integrated) result.push_back(g);
+        }
+        return result.empty() ? pool : result;
+    }
+
+    static std::vector<aila::multigpu::GpuDeviceProfile> to_profiles(
+        const std::vector<GpuDeviceInfo>& gpus) {
+        std::vector<aila::multigpu::GpuDeviceProfile> profiles;
+        profiles.reserve(gpus.size());
+        for (const auto& g : gpus) profiles.push_back(g.to_profile());
+        return profiles;
+    }
+
+    aila::multigpu::GpuDeviceProfile device_profile() const {
+        const sycl::device dev = q_.get_device();
+        aila::multigpu::GpuDeviceProfile p{};
+        p.l0_index = 0;
+        try { p.name = dev.get_info<sycl::info::device::name>(); } catch (...) {}
+        try { p.vram_bytes = dev.get_info<sycl::info::device::global_mem_size>(); } catch (...) {}
+        query_device_pci_ids(dev, p.vendor_id, p.device_id);
+        p.integrated = is_integrated_gpu(dev);
+        p.arch = aila::multigpu::ClassifyGpuArch(p.vendor_id, p.device_id, p.integrated);
+        const auto gpus = enumerate_gpu_devices(/*discrete_only=*/false);
+        for (const auto& g : gpus) {
+            if (g.device == dev) {
+                p.l0_index = g.index;
+                p.driver_index = g.driver_index;
+                break;
+            }
+        }
+        return p;
+    }
+
+    // Lightweight H2D/D2H host-pinned copy bandwidth probe (default 16 MiB).
+    // Never throws; returns {0.0, 0.0} on failure so startup is never blocked.
+    std::pair<double, double> measure_host_bandwidth_gbps(size_t probe_bytes = 16ull << 20) noexcept {
+        if (probe_bytes == 0) return {0.0, 0.0};
+        void* d_buf = nullptr;
+        void* h_buf = nullptr;
+        try {
+            q_.wait_and_throw();
+            d_buf = sycl::malloc_device(probe_bytes, q_);
+            h_buf = sycl::malloc_host(probe_bytes, q_);
+            if (!d_buf || !h_buf) {
+                if (d_buf) sycl::free(d_buf, q_);
+                if (h_buf) sycl::free(h_buf, q_);
+                return {0.0, 0.0};
+            }
+            std::memset(h_buf, 0x5A, (std::min)(probe_bytes, size_t(1ull << 20)));
+            const size_t warm_bytes = (std::min)(probe_bytes, size_t(1ull << 20));
+            q_.memcpy(d_buf, h_buf, warm_bytes).wait_and_throw();
+            q_.memcpy(h_buf, d_buf, warm_bytes).wait_and_throw();
+            const auto t0 = std::chrono::steady_clock::now();
+            q_.memcpy(d_buf, h_buf, probe_bytes).wait_and_throw();
+            const auto t1 = std::chrono::steady_clock::now();
+            q_.memcpy(h_buf, d_buf, probe_bytes).wait_and_throw();
+            const auto t2 = std::chrono::steady_clock::now();
+            sycl::free(d_buf, q_);
+            sycl::free(h_buf, q_);
+            const double h2d_s = std::chrono::duration<double>(t1 - t0).count();
+            const double d2h_s = std::chrono::duration<double>(t2 - t1).count();
+            const double gb = static_cast<double>(probe_bytes) / 1.0e9;
+            return {(h2d_s > 0.0) ? (gb / h2d_s) : 0.0, (d2h_s > 0.0) ? (gb / d2h_s) : 0.0};
+        } catch (...) {
+            try { if (d_buf) sycl::free(d_buf, q_); } catch (...) {}
+            try { if (h_buf) sycl::free(h_buf, q_); } catch (...) {}
+            return {0.0, 0.0};
+        }
+    }
+
+    // Builds one shared sycl::context per unique platform across the requested stage
+    // devices (deduplicating identical physical devices so virtual PP on 1 GPU shares
+    // one sycl::context), returning a context aligned 1:1 with stage_devices.
+    static std::vector<sycl::context> build_stage_sycl_contexts(
+        const std::vector<sycl::device>& stage_devices) {
+        std::vector<sycl::platform> unique_platforms;
+        std::vector<std::vector<sycl::device>> platform_devices;
+        std::vector<size_t> stage_platform_idx(stage_devices.size(), 0);
+
+        for (size_t i = 0; i < stage_devices.size(); ++i) {
+            const auto plat = stage_devices[i].get_platform();
+            size_t pidx = unique_platforms.size();
+            for (size_t p = 0; p < unique_platforms.size(); ++p) {
+                if (unique_platforms[p] == plat) { pidx = p; break; }
+            }
+            if (pidx == unique_platforms.size()) {
+                unique_platforms.push_back(plat);
+                platform_devices.emplace_back();
+            }
+            stage_platform_idx[i] = pidx;
+            auto& pdevs = platform_devices[pidx];
+            if (std::find(pdevs.begin(), pdevs.end(), stage_devices[i]) == pdevs.end()) {
+                pdevs.push_back(stage_devices[i]);
+            }
+        }
+
+        std::vector<sycl::context> plat_ctxs;
+        plat_ctxs.reserve(unique_platforms.size());
+        for (size_t p = 0; p < unique_platforms.size(); ++p) {
+            plat_ctxs.emplace_back(platform_devices[p]);
+        }
+
+        std::vector<sycl::context> out;
+        out.reserve(stage_devices.size());
+        for (size_t i = 0; i < stage_devices.size(); ++i) {
+            out.push_back(plat_ctxs[stage_platform_idx[i]]);
+        }
+        return out;
+    }
+
+    // Parses AILA_PP_DEVICES (comma/space-separated GPU indices, e.g. "0,1").
+    // Returns empty when unset or single-stage (< 2 devices).
+    static std::vector<int> parse_pp_device_indices() {
+        const std::string raw = aila::env::read_string("AILA_PP_DEVICES", "");
+        if (raw.empty()) return {};
+        std::vector<int> out;
+        size_t pos = 0;
+        while (pos < raw.size()) {
+            size_t sep = raw.find_first_of(", ", pos);
+            std::string tok = (sep == std::string::npos) ? raw.substr(pos) : raw.substr(pos, sep - pos);
+            while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.erase(tok.begin());
+            while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.pop_back();
+            if (!tok.empty()) {
+                out.push_back(std::stoi(tok));
+            }
+            if (sep == std::string::npos) break;
+            pos = sep + 1;
+        }
+        if (out.size() < 2) return {};
+        return out;
+    }
+
+    // Creates the primary Stage 0 Context. When AILA_PP_DEVICES specifies >=2
+    // stages, binds Stage 0 into a shared sycl::context spanning all same-platform
+    // PP devices so HostPinnedTransport uses its zero-CPU-copy shared-context path.
+    static std::vector<sycl::device> resolve_validated_pp_devices(const std::vector<int>& pp_devs) {
+        const auto gpus = enumerate_gpu_devices(/*discrete_only=*/false);
+        const auto profiles = to_profiles(gpus);
+        const auto check = aila::multigpu::ValidatePpTopology(
+            pp_devs,
+            profiles,
+            aila::env::read_flag("AILA_ALLOW_UNSUPPORTED_GPU", false),
+            aila::env::read_flag("AILA_ALLOW_IGPU", false),
+            aila::env::read_flag("AILA_ALLOW_VIRTUAL_PP", false));
+        if (!check.ok) {
+            throw std::invalid_argument(check.error);
+        }
+        std::vector<sycl::device> stage_devs;
+        stage_devs.reserve(pp_devs.size());
+        for (int dev_idx : pp_devs) {
+            stage_devs.push_back(gpus[static_cast<size_t>(dev_idx)].device);
+        }
+        return stage_devs;
+    }
+
+    static Context create_primary_context(Trace* trace = nullptr, bool enableProfiling = false) {
+        const auto pp_devs = parse_pp_device_indices();
+        if (pp_devs.size() >= 2) {
+            const auto stage_devs = resolve_validated_pp_devices(pp_devs);
+            const auto stage_ctxs = build_stage_sycl_contexts(stage_devs);
+            return Context(stage_ctxs[0], stage_devs[0], trace, enableProfiling);
+        }
+        return Context(trace, enableProfiling);
+    }
+
+    static std::unique_ptr<Context> make_primary_context(Trace* trace = nullptr, bool enableProfiling = false) {
+        const auto pp_devs = parse_pp_device_indices();
+        if (pp_devs.size() >= 2) {
+            const auto stage_devs = resolve_validated_pp_devices(pp_devs);
+            const auto stage_ctxs = build_stage_sycl_contexts(stage_devs);
+            return std::make_unique<Context>(stage_ctxs[0], stage_devs[0], trace, enableProfiling);
+        }
+        return std::make_unique<Context>(trace, enableProfiling);
     }
 
     Context(const Context&) = delete;
@@ -434,6 +771,47 @@ public:
 private:
     static inline sycl::device select_default_device() {
         aila::env::ensure_sycl_runtime_initialized();
+#ifdef __linux__
+        aila::EnsureLocalVramMonitorInitialized();
+#endif
+        const bool allow_unsupported = aila::env::read_flag("AILA_ALLOW_UNSUPPORTED_GPU", false);
+        const bool allow_igpu = aila::env::read_flag("AILA_ALLOW_IGPU", false);
+        const std::string selector = aila::env::read_string("ONEAPI_DEVICE_SELECTOR", "");
+        const auto gpus = enumerate_gpu_devices(/*discrete_only=*/false);
+        const auto profiles = to_profiles(gpus);
+        if (!gpus.empty()) {
+            size_t chosen = 0;
+            if (selector.empty() && gpus.size() > 1) {
+                // Auto-select the first supported DG2 discrete GPU so mixed iGPU/Xe2 hosts
+                // default to a supported card instead of failing on index 0.
+                for (size_t i = 0; i < gpus.size(); ++i) {
+                    if (!gpus[i].integrated && gpus[i].arch == aila::multigpu::GpuArch::Dg2) {
+                        chosen = i;
+                        break;
+                    }
+                }
+            } else if (!selector.empty()) {
+                const sycl::device default_dev(sycl::default_selector_v);
+                bool matched = false;
+                for (size_t i = 0; i < gpus.size(); ++i) {
+                    if (gpus[i].device == default_dev) {
+                        chosen = i;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) return default_dev;
+            }
+            const auto check = aila::multigpu::ValidateSingleDevice(
+                profiles[chosen], profiles, allow_unsupported, allow_igpu);
+            if (!check.ok) {
+                throw std::invalid_argument(check.error);
+            }
+            for (const auto& w : check.warnings) {
+                std::cerr << "[WARN] [GpuTopology] " << w << std::endl;
+            }
+            return gpus[chosen].device;
+        }
         return sycl::device(sycl::default_selector_v);
     }
 

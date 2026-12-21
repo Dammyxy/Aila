@@ -17,7 +17,8 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
 
         // 1. Create context
         AILA_LOG_INFO("[1/3] Initializing GPU context...");
-        ctx_ = std::make_unique<Context>(nullptr,aila::env::read_flag("AILA_PROFILE_Q4E_COLD_DEVICE",false));
+        ctx_ = Context::make_primary_context(
+            nullptr, aila::env::read_flag("AILA_PROFILE_Q4E_COLD_DEVICE", false));
 
         // Detection models are self-contained and intentionally do not initialize
         // tokenizer, generation backend, KV cache, or token warmup state.
@@ -501,8 +502,8 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         // 5. Warmup to amortize first-run JIT/primitive costs
         auto* q4e_warmup_backend=dynamic_cast<Qwen4ExpBnb4Backend*>(backend_.get());
         if(q4e_warmup_backend)q4e_warmup_backend->SetColdEpochEnabled(false);
-        const std::string dflash2_dir = aila::env::read_string("AILA_DFLASH2_MODEL", "");
-        const bool requested_engine_mtp = q4e_warmup_backend != nullptr &&
+        std::string dflash2_dir = aila::env::read_string("AILA_DFLASH2_MODEL", "");
+        bool requested_engine_mtp = q4e_warmup_backend != nullptr &&
             (aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false) ||
              aila::env::read_flag("AILA_Q4E_SERVER_MTP", false));
         if (requested_engine_mtp && !dflash2_dir.empty()) {

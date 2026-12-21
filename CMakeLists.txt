@@ -280,6 +280,7 @@ set(CORE_CPU_SOURCES
 # Core SYCL/Aurex operator sources (no model backends)
 set(CORE_OPS_SOURCES
     src/core/ContextAurex.cpp
+    src/core/InterGpuTransport.cpp
     src/memory/KVCache.cpp
     src/utils/SafeTensors.cpp
     src/lora/LoraLoader.cpp
@@ -575,6 +576,9 @@ add_library(AilaCoreOps STATIC ${CORE_OPS_SOURCES})
 target_compile_definitions(AilaCoreOps PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_link_libraries(AilaCoreOps PUBLIC AilaCore Aurex::aurex AilaSyclOptions)
 target_link_libraries(AilaCoreOps PUBLIC TBB::tbb)
+if(NOT WIN32)
+    target_link_libraries(AilaCoreOps PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+endif()
 if(TARGET AilaLevelZero)
     target_link_libraries(AilaCoreOps PUBLIC AilaLevelZero)
 endif()
@@ -666,6 +670,7 @@ set(AILA_CORE_OPS_SYCL_PCH_SOURCES ${CORE_OPS_SOURCES})
 list(REMOVE_ITEM AILA_CORE_OPS_SYCL_PCH_SOURCES
     src/ops/Qwen4ExpCpuExpertOps.cpp
     src/core/ContextAurex.cpp
+    src/core/InterGpuTransport.cpp
 )
 aila_enable_sycl_pch(AilaCoreOps SOURCES ${AILA_CORE_OPS_SYCL_PCH_SOURCES})
 
@@ -959,6 +964,14 @@ set_tests_properties(AilaQwen4ExpSessionTests PROPERTIES
     LABELS "gpu;inference;qwen4_exp" RESOURCE_LOCK aila_gpu
     SKIP_RETURN_CODE 77 TIMEOUT 300)
 
+add_executable(AilaQwen4ExpPpTests tests/models/Qwen4ExpPpTests.cpp)
+target_compile_definitions(AilaQwen4ExpPpTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_link_libraries(AilaQwen4ExpPpTests PRIVATE AilaLib)
+add_test(NAME AilaQwen4ExpPpTests COMMAND AilaQwen4ExpPpTests)
+set_tests_properties(AilaQwen4ExpPpTests PROPERTIES
+    LABELS "gpu;inference;qwen4exp" RESOURCE_LOCK aila_gpu
+    SKIP_RETURN_CODE 77 TIMEOUT 300)
+
 add_executable(AilaQwen35GroupedBf16Tests tests/inference/Qwen35GroupedBf16Tests.cpp)
 target_compile_definitions(AilaQwen35GroupedBf16Tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 if(MSVC)
@@ -1062,6 +1075,24 @@ if(AILA_LEVEL_ZERO_INCLUDE_DIR AND AILA_LEVEL_ZERO_LOADER_LIBRARY)
         find_package(Threads REQUIRED)
         target_link_libraries(AilaMultiGpuProbe PRIVATE Threads::Threads)
     endif()
+endif()
+add_executable(AilaInterGpuTransportTests
+    tests/core/InterGpuTransportTests.cpp
+    src/core/InterGpuTransport.cpp
+    src/core/ContextAurex.cpp
+    src/core/ExecutionTrace.cpp
+    src/memory/LargePages.cpp
+    src/profile/Profiling.cpp)
+target_compile_definitions(AilaInterGpuTransportTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_include_directories(AilaInterGpuTransportTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
+)
+target_link_libraries(AilaInterGpuTransportTests PRIVATE
+    Aurex::aurex simdjson AilaSyclOptions)
+if(TARGET AilaLevelZero)
+    target_link_libraries(AilaInterGpuTransportTests PRIVATE AilaLevelZero)
 endif()
 add_executable(AilaKernelSubmitProbe
     tests/ops/KernelSubmitProbe.cpp
@@ -1656,11 +1687,15 @@ set_tests_properties(AilaIpcProtocolTests PROPERTIES LABELS "cpu;ipc" TIMEOUT 30
 # its whole-request WorkerProcess. None of these libraries loads a SYCL runtime.
 add_library(AilaInferenceProtocol STATIC
     src/ipc/IpcProtocol.cpp
-    src/ipc/InferenceProtocol.cpp)
+    src/ipc/InferenceProtocol.cpp
+    src/ipc/SharedMemorySegment.cpp)
 target_compile_definitions(AilaInferenceProtocol PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(AilaInferenceProtocol PRIVATE -fno-sycl -Wno-unused-command-line-argument)
 target_include_directories(AilaInferenceProtocol PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(AilaInferenceProtocol PUBLIC simdjson)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(AilaInferenceProtocol PUBLIC rt)
+endif()
 if(WIN32)
     target_link_directories(AilaInferenceProtocol PUBLIC "${AILA_COMPILER_ROOT}/lib")
 endif()

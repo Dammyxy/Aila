@@ -247,7 +247,165 @@
     }
   }
 
-  function renderSlots(slots, maxSessions, mtpEnabled, dflash2Enabled) {
+  function formatTopologyBadge(model) {
+    if (!model) return '';
+    if (model.pd_mode) {
+      return 'PD ' + fmtInt(model.prefill_workers || 0) + 'P' + fmtInt(model.decode_workers || 0) + 'D';
+    }
+    if (model.pp_mode && Number(model.pp_stages) > 1) {
+      return 'PP ×' + fmtInt(model.pp_stages);
+    }
+    if (Number(model.dp_size) > 1) {
+      return 'DP ×' + fmtInt(model.dp_size);
+    }
+    return '';
+  }
+
+  function renderWorkersPanel(data) {
+    const card = $('mon-workers-card');
+    const summary = $('mon-workers-summary');
+    const pdStats = $('mon-pd-stats');
+    const grid = $('mon-workers-grid');
+    if (!card || !grid) return;
+
+    const model = data.model || {};
+    const hwGpus = (data.hardware && Array.isArray(data.hardware.gpus)) ? data.hardware.gpus : [];
+    const parseDevIdx = (sel) => {
+      const m = String(sel || '').match(/(\d+)$/);
+      return m ? Number(m[1]) : -1;
+    };
+    const gpuByIndex = (sel) => {
+      const idx = parseDevIdx(sel);
+      return (idx >= 0 && hwGpus.length > 1) ? (hwGpus.find((g) => Number(g.index) === idx) || null) : null;
+    };
+    const workers = Array.isArray(data.workers) ? data.workers : [];
+    const isPd = Boolean(model.pd_mode);
+    const isPp = Boolean(model.pp_mode && Number(model.pp_stages) > 1);
+    const isDp = !isPd && !isPp && (Number(model.dp_size) > 1 || workers.length > 1);
+
+    if (!(isPd || isPp || isDp)) {
+      card.classList.add('hidden');
+      if (pdStats) {
+        pdStats.classList.add('hidden');
+        pdStats.innerHTML = '';
+      }
+      grid.innerHTML = '';
+      return;
+    }
+
+    card.classList.remove('hidden');
+    const topo = formatTopologyBadge(model);
+    const isHealthyStatus = (st) => String(st || '').toLowerCase() === 'ready';
+
+    if (summary) {
+      if (isPp) {
+        summary.textContent = topo;
+        summary.className = 'badge mono';
+      } else {
+        const readyCount = workers.filter((w) => isHealthyStatus(w && w.status)).length;
+        const totalWorkers = workers.length || Number(model.dp_size) || 0;
+        const healthTxt = totalWorkers > 0 ? t('monWorkerHealthyFmt', { ready: readyCount, total: totalWorkers }) : '';
+        summary.textContent = [topo, healthTxt].filter(Boolean).join(' · ');
+        summary.className = 'badge mono' + (readyCount > 0 && readyCount < totalWorkers ? ' badge-warn' : (readyCount > 0 ? ' badge-ok' : ''));
+      }
+    }
+
+    if (pdStats) {
+      if (isPd) {
+        const bytes = Number(model.pd_last_transfer_bytes) || 0;
+        const ms = Number(model.pd_last_transfer_ms) || 0;
+        const shmText = (bytes > 0 || ms > 0)
+          ? ((bytes > 0 ? (bytes / 1048576).toFixed(1) + ' MB' : '—') + ' / ' + ms.toFixed(1) + ' ms')
+          : '—';
+        pdStats.innerHTML =
+          '<span class="mon-pd-stat"><span class="muted">' + esc(t('monPdRouted')) + '</span> <strong class="mono">' + fmtInt(model.pd_routed_requests || 0) + '</strong></span>' +
+          '<span class="mon-pd-stat"><span class="muted">' + esc(t('monPdBypassed')) + '</span> <strong class="mono">' + fmtInt(model.pd_bypassed_requests || 0) + '</strong></span>' +
+          '<span class="mon-pd-stat"><span class="muted">' + esc(t('monPdFallback')) + '</span> <strong class="mono' + (Number(model.pd_fallback_requests) > 0 ? ' is-warn' : '') + '">' + fmtInt(model.pd_fallback_requests || 0) + '</strong></span>' +
+          '<span class="mon-pd-stat"><span class="muted">' + esc(t('monPdShm')) + '</span> <strong class="mono">' + esc(shmText) + '</strong></span>';
+        pdStats.classList.remove('hidden');
+      } else {
+        pdStats.classList.add('hidden');
+        pdStats.innerHTML = '';
+      }
+    }
+
+    if (isPp) {
+      const devices = Array.isArray(model.pp_devices) ? model.pp_devices : [];
+      const layerParts = String(model.pp_stage_layers || '').split(',').map((s) => s.trim()).filter(Boolean);
+      const primaryStatus = workers.length > 0 ? String(workers[0].status || 'ready') : 'ready';
+      const stOk = isHealthyStatus(primaryStatus);
+      grid.innerHTML = devices.map((dev, idx) => {
+        const layers = layerParts.length === devices.length ? layerParts[idx] : '';
+        const gpu = gpuByIndex(dev);
+        const gpuMetrics = [];
+        if (layers) gpuMetrics.push('<span>' + esc(t('monWorkerLayers')) + ': <strong class="mono">' + esc(layers) + '</strong></span>');
+        if (gpu && gpu.load_pct !== null && gpu.load_pct !== undefined && Number.isFinite(Number(gpu.load_pct))) {
+          gpuMetrics.push('<span>GPU: <strong class="mono">' + Number(gpu.load_pct).toFixed(0) + '%</strong></span>');
+        }
+        if (gpu && Number(gpu.vram_used_bytes) > 0) {
+          gpuMetrics.push('<span>VRAM: <strong class="mono">' + esc(fmtGb(gpu.vram_used_bytes) + ' GB') + '</strong></span>');
+        }
+        return '<div class="mon-worker-tile' + (stOk ? '' : ' is-degraded') + '">' +
+          '<div class="mon-worker-head">' +
+            '<div class="mon-worker-title">' +
+              '<span class="mon-dot ' + (stOk ? 'is-generating' : 'is-idle') + '"></span>' +
+              '<strong class="mono">S' + fmtInt(idx) + '</strong>' +
+              '<span class="mon-role-pill is-stage mono">' + esc(t('monRoleStage')) + '</span>' +
+            '</div>' +
+            '<span class="mon-worker-status mono">' + esc(primaryStatus) + '</span>' +
+          '</div>' +
+          '<div class="mon-worker-dev mono">' + esc(dev || '--') + '</div>' +
+          (gpuMetrics.length ? '<div class="mon-worker-metrics">' + gpuMetrics.join('') + '</div>' : '') +
+        '</div>';
+      }).join('');
+      return;
+    }
+
+    grid.innerHTML = workers.map((w, idx) => {
+      const roleRaw = String((w && w.role) || 'unified').toLowerCase();
+      let roleClass = 'is-unified';
+      let roleKey = 'monRoleUnified';
+      if (roleRaw === 'prefill') {
+        roleClass = 'is-prefill';
+        roleKey = 'monRolePrefill';
+      } else if (roleRaw === 'decode') {
+        roleClass = 'is-decode';
+        roleKey = 'monRoleDecode';
+      }
+      const statusText = String((w && w.status) || 'unknown');
+      const stOk = isHealthyStatus(statusText);
+      const activeReq = Number(w && w.active_requests) || 0;
+      const maxSess = Number(w && w.max_sessions) || 0;
+      const liveTps = Number(w && w.live_decode_tok_per_s) || 0;
+      const usmBytes = Number(w && w.usm_device_bytes) || 0;
+      const served = Number(w && w.total_served) || 0;
+      const failed = Number(w && w.total_failed) || 0;
+      const hits = Number(w && w.prefix_hits) || 0;
+      const wIdx = (w && typeof w.index === 'number') ? w.index : idx;
+
+      return '<div class="mon-worker-tile' + (stOk ? '' : ' is-degraded') + '">' +
+        '<div class="mon-worker-head">' +
+          '<div class="mon-worker-title">' +
+            '<span class="mon-dot ' + (stOk ? (activeReq > 0 ? 'is-generating' : 'is-cached') : 'is-idle') + '"></span>' +
+            '<strong class="mono">W' + fmtInt(wIdx) + '</strong>' +
+            '<span class="mon-role-pill ' + roleClass + ' mono">' + esc(t(roleKey)) + '</span>' +
+          '</div>' +
+          '<span class="mon-worker-status mono">' + esc(statusText) + '</span>' +
+        '</div>' +
+        '<div class="mon-worker-dev mono">' + esc((w && w.device_selector) || '--') + '</div>' +
+        '<div class="mon-worker-metrics">' +
+          '<span>' + esc(t('monWorkerSlots')) + ': <strong class="mono">' + fmtInt(activeReq) + (maxSess > 0 ? '/' + fmtInt(maxSess) : '') + '</strong></span>' +
+          (liveTps > 0 ? '<span><strong class="mono">' + liveTps.toFixed(1) + ' t/s</strong></span>' : '') +
+          (() => { const g = gpuByIndex(w && w.device_selector); return (g && g.load_pct !== null && g.load_pct !== undefined && Number.isFinite(Number(g.load_pct))) ? ('<span>GPU: <strong class="mono">' + Number(g.load_pct).toFixed(0) + '%</strong></span>') : ''; })() +
+          '<span>' + esc(t('monWorkerVram')) + ': <strong class="mono">' + (usmBytes > 0 ? esc(fmtGb(usmBytes) + ' GB') : '—') + '</strong></span>' +
+          '<span>' + esc(t('monWorkerServed')) + ': <strong class="mono">' + fmtInt(served) + (failed > 0 ? '/' + fmtInt(failed) + '!' : '') + '</strong></span>' +
+          '<span>' + esc(t('monWorkerHits')) + ': <strong class="mono">' + fmtInt(hits) + '</strong></span>' +
+        '</div>' +
+      '</div>';
+    }).join('');
+  }
+
+  function renderSlots(slots, maxSessions, mtpEnabled, dflash2Enabled, model) {
     const grid = $('mon-slots-grid');
     const summary = $('mon-slots-summary');
     if (!grid) return;
@@ -255,9 +413,11 @@
     const list = Array.isArray(slots) ? slots : [];
     const total = Math.max(list.length, Number(maxSessions) || 1);
     const busyCount = list.filter((s) => s && (s.state === 'generating' || s.state === 'reading')).length;
+    const topo = formatTopologyBadge(model);
 
     if (summary) {
-      summary.textContent = t('monSlotsBusyFmt', { busy: busyCount, total });
+      const topoTag = topo ? (' · ' + topo) : '';
+      summary.textContent = t('monSlotsBusyFmt', { busy: busyCount, total }) + topoTag;
       summary.className = 'badge mono' + (busyCount > 0 ? ' badge-ok' : '');
     }
 
@@ -329,9 +489,13 @@
       const outStr = output === null ? '—' : fmtInt(output) +
         (metric(s.max_new_tokens) > 0 ? ' / ' + fmtInt(s.max_new_tokens) : '');
 
-      const modeBadge = dflash2Enabled
+      const multiWorker = Boolean(model && (model.pd_mode || Number(model.dp_size) > 1));
+      const workerBadge = (typeof s.worker_index === 'number' && multiWorker)
+        ? '<span class="mon-mini-badge mono">W' + fmtInt(s.worker_index) + '</span>'
+        : '';
+      const modeBadge = workerBadge + (dflash2Enabled
         ? '<span class="mon-mini-badge mon-badge-emerald mono">DFlash2</span>'
-        : (mtpEnabled ? '<span class="mon-mini-badge mon-badge-emerald mono">MTP</span>' : '');
+        : (mtpEnabled ? '<span class="mon-mini-badge mon-badge-emerald mono">MTP</span>' : ''));
       const lockBtn = sessionId > 0
         ? '<button type="button" class="mon-slot-lock-btn mono' + (isLocked ? ' is-locked' : '') + '"' +
             ' data-session-id="' + esc(String(sessionId)) + '"' +
@@ -458,6 +622,17 @@
     if ($('mon-model-addr')) {
       $('mon-model-addr').textContent = (model.host || '127.0.0.1') + ':' + (model.port || 8080);
     }
+    if ($('mon-model-topology')) {
+      const topoEl = $('mon-model-topology');
+      const topoText = formatTopologyBadge(model);
+      if (topoText) {
+        topoEl.textContent = topoText;
+        topoEl.classList.remove('hidden');
+      } else {
+        topoEl.textContent = '--';
+        topoEl.classList.add('hidden');
+      }
+    }
     if ($('mon-uptime')) {
       $('mon-uptime').textContent = t('monUptimeFmt', { val: fmtUptime(data.uptime_s || 0) });
     }
@@ -541,6 +716,21 @@
     const hasGpuLoad = gpuLoad !== null && gpuLoad !== undefined && Number.isFinite(Number(gpuLoad)) && Number(gpuLoad) >= 0;
     if ($('mon-gpu-load')) $('mon-gpu-load').textContent = hasGpuLoad ? Number(gpuLoad).toFixed(0) : '—';
     if ($('mon-gpu-name')) $('mon-gpu-name').textContent = hw.gpu_name || t('monUnavailable');
+    const hwGpus = Array.isArray(hw.gpus) ? hw.gpus : [];
+    const gpuPerEl = $('mon-gpu-per-device');
+    if (gpuPerEl) {
+      if (hwGpus.length > 1) {
+        gpuPerEl.innerHTML = hwGpus.map((g) => {
+          const lp = (g.load_pct !== null && g.load_pct !== undefined && Number.isFinite(Number(g.load_pct)) && Number(g.load_pct) >= 0) ? clampPct(Number(g.load_pct)) : null;
+          const loadStr = lp === null ? '—' : (lp.toFixed(0) + '%');
+          return '<span class="mon-per-gpu-item mono"><span class="muted">G' + fmtInt(g.index) + '</span><strong>' + esc(loadStr) + '</strong><span class="mon-per-gpu-bar"><span style="width:' + (lp === null ? 0 : lp).toFixed(1) + '%"></span></span></span>';
+        }).join('');
+        gpuPerEl.classList.remove('hidden');
+      } else {
+        gpuPerEl.innerHTML = '';
+        gpuPerEl.classList.add('hidden');
+      }
+    }
     renderSparkline($('mon-spark-gpu'), hist.gpu_load_pct, {
       fixedMax: 100,
     });
@@ -559,6 +749,22 @@
         budget: vramBudget > 0 ? (fmtGb(vramBudget) + ' GB') : '—',
         usm: usmDev > 0 ? (fmtGb(usmDev) + ' GB') : '—',
       });
+    }
+    const vramPerEl = $('mon-vram-per-device');
+    if (vramPerEl) {
+      if (hwGpus.length > 1) {
+        vramPerEl.innerHTML = hwGpus.map((g) => {
+          const u = Number(g.vram_used_bytes || 0);
+          const tot = Number(g.vram_total_bytes || g.vram_budget_bytes || 0);
+          const pct = tot > 0 ? clampPct((100 * u) / tot) : 0;
+          const txt = fmtGb(u) + (tot > 0 ? '/' + fmtGb(tot) + 'G' : 'G');
+          return '<span class="mon-per-gpu-item mono"><span class="muted">G' + fmtInt(g.index) + '</span><strong>' + esc(txt) + '</strong><span class="mon-per-gpu-bar"><span style="width:' + pct.toFixed(1) + '%"></span></span></span>';
+        }).join('');
+        vramPerEl.classList.remove('hidden');
+      } else {
+        vramPerEl.innerHTML = '';
+        vramPerEl.classList.add('hidden');
+      }
     }
     renderSparkline($('mon-spark-vram'), hist.vram_used_gb, {
       fixedMax: vramTotalGb > 0 ? vramTotalGb : 0,
@@ -724,7 +930,8 @@
 
     // Expert residency and live worker slots
     drawExpertHexGrid(eng, Boolean(opts.forceHex));
-    renderSlots(data.slots, model.max_sessions, Boolean(eng.mtp_enabled), dflash2Enabled);
+    renderWorkersPanel(data);
+    renderSlots(data.slots, model.max_sessions, Boolean(eng.mtp_enabled), dflash2Enabled, model);
 
     // D. Recent Requests Table
     renderRecentRequests(data.recent_requests);
@@ -799,6 +1006,22 @@
         kv_type: h.kv_type || '--',
         context_tokens: Number(h.context_tokens) || 0,
         max_sessions: maxSessions,
+        dp_size: Number(h.dp_size) || 1,
+        pp_mode: Boolean(h.pp_mode),
+        pp_stages: Number(h.pp_stages) || 0,
+        pp_devices: Array.isArray(h.pp_devices) ? h.pp_devices : [],
+        pp_stage_layers: h.pp_stage_layers || '',
+        pd_mode: Boolean(h.pd_mode),
+        prefill_workers: Number(h.prefill_workers) || 0,
+        decode_workers: Number(h.decode_workers) || 0,
+        healthy_prefill_workers: Number(h.healthy_prefill_workers) || 0,
+        healthy_decode_workers: Number(h.healthy_decode_workers) || 0,
+        pd_min_prefill_tokens: Number(h.pd_min_prefill_tokens) || 0,
+        pd_routed_requests: Number(h.pd_routed_requests) || 0,
+        pd_bypassed_requests: Number(h.pd_bypassed_requests) || 0,
+        pd_fallback_requests: Number(h.pd_fallback_requests) || 0,
+        pd_last_transfer_bytes: Number(h.pd_last_transfer_bytes) || 0,
+        pd_last_transfer_ms: Number(h.pd_last_transfer_ms) || 0,
         max_decode_batch_size: Number(h.max_decode_batch_size) || 1,
         prefill_chunk_size: Number(h.prefill_chunk_size) || 0,
         host: h.host || '127.0.0.1',
@@ -829,6 +1052,8 @@
       hardware: {
         gpu_name: 'GPU',
         gpu_load_pct: null,
+        gpu_count: 0,
+        gpus: [],
         vram_used_bytes: Number(rm.device_bytes || mem.model_resident_device_bytes_at_load) || 0,
         vram_budget_bytes: Number(mem.max_device_bytes) || 0,
         vram_total_bytes: 0,
@@ -863,6 +1088,21 @@
         context_capacity_tokens: Number(h.context_tokens) || 0,
       },
       slots,
+      workers: Array.isArray(h.dp_workers) ? h.dp_workers.map((w) => ({
+        index: Number(w.index) || 0,
+        role: w.role || 'unified',
+        device_selector: w.device_selector || '',
+        status: w.status || 'unknown',
+        active_requests: Number(w.active_requests) || 0,
+        max_sessions: Number(w.max_sessions) || 0,
+        cached_sessions: Number(w.cached_sessions) || 0,
+        prefix_hits: Number(w.prefix_hits) || 0,
+        reused_tokens: Number(w.reused_tokens) || 0,
+        total_served: Number(w.total_served) || 0,
+        total_failed: Number(w.total_failed) || 0,
+        live_decode_tok_per_s: 0,
+        usm_device_bytes: 0,
+      })) : [],
       history: {
         interval_ms: 1000,
         decode_tps: [],

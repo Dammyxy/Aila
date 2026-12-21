@@ -17,7 +17,7 @@ $env:AILA_KV_QUANT = "0"
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | `AILA_RUNTIME_DLL_DIR` | directory path | directory containing `AilaShared.dll` | Directory containing `AilaWorker.exe` and the private oneAPI runtime. Relative values resolve relative to AilaShared.dll; absolute values are accepted. The selected path is normalized to an absolute path internally. An unset or empty value enables the legacy flat layout. |
-| `AILA_LEGACY_TEXT_V2` | integer flag | `0` | Set `1` to route supported pure-text legacy C ABI calls through shared Model/Session/Request and IPC v2. Requires matching `AilaInference.dll` beside `AilaShared.dll`; Worker remains in `AILA_RUNTIME_DLL_DIR`. At most 4 Sessions share each owner. The generated-token ceiling follows context capacity, up to 32768, while prompt + generation must fit the shared 32768-token reservation budget. Media/quantized-KV/legacy-linear models retain v1. See [legacy text adapter](legacy-text-adapter.md). |
+| `AILA_LEGACY_TEXT_V2` | integer flag | `0` | Set `1` to route supported pure-text legacy C ABI calls through shared Model/Session/Request and IPC v2. Requires matching `AilaInference.dll` beside `AilaShared.dll`; Worker remains in `AILA_RUNTIME_DLL_DIR`. At most 4 Sessions share each owner. The generated-token ceiling follows context capacity, up to 32768, while prompt + generation must fit the shared 32768-token reservation budget. Media/quantized-KV/legacy-linear models retain v1. See [legacy text adapter](async-c-api.md). |
 | `AILA_LEGACY_TEXT_MAX_SESSIONS` | unsigned decimal, 1–4 | `4` | Lower the number of legacy text Sessions sharing a Model/Worker; a full owner rejects another Engine without starting an extra Worker. |
 | `AILA_LEGACY_TEXT_MAX_SESSION_CACHE_BYTES` | uint64 decimal bytes | `0` | Total reserved device cache/state payload for Sessions sharing one legacy text Model; `0` uses the Session-count bound alone. |
 | `AILA_LEGACY_TEXT_MAX_DEVICE_BYTES` | uint64 decimal bytes | `0` | Maximum explicit device USM owned by this shared legacy Worker, including weights, Session state and execution scratch. `0` disables this additional byte ceiling. |
@@ -298,10 +298,11 @@ Routed experts are partitioned across two cooperating resident tiers: `Qwen4ExpA
 | `AILA_Q4E_KV_STREAM` | bool | `auto` (`1` when BF16 `>=64K` or INT8 `>=128K`, and resident slot pool < logical blocks) | Enable QSA KV streaming: keeps authoritative full-context K/V (and INT8 scales) in pinned host USM while holding a bounded VRAM slot pool with device-side CLOCK eviction and `indexer_compressed_k` in VRAM. Auto-decided in `SessionMemory` when unset (independent of INT8 KV auto-selection which triggers at `>65536` under `--kv-type auto`). |
 | `AILA_Q4E_KV_RESIDENT_TOKENS` | int | `auto` (`16384` fallback, tiers `8208/16384/32768/65536`) | Number of logical KV tokens kept in the VRAM slot pool per full-attention layer when `AILA_Q4E_KV_STREAM=1` (minimum `8208` = `2052` 4-token blocks). When unset, load-time DXGI headroom selects the largest fitting tier. |
 | `AILA_Q4E_KV_HOST_SEGMENT_TOKENS` | int | `16384` | Tokens per pinned host USM KV segment when `AILA_Q4E_KV_STREAM=1` (clamped to `[4096, capacity]`, auto-scaled so segment count <= `16`). Segments are allocated lazily as context grows instead of pinning full `capacity` upfront. |
-| `AILA_Q4E_IDLE_SESSION_OFFLOAD` | bool | `auto` (`true` when `max_seq_len >= 4096`) | Automatically suspend idle (unleased) `Qwen4Exp` sessions and their MTP draft state from GPU VRAM to host RAM whenever another session allocates or resumes, keeping peak multi-session VRAM equal to 1 session while preserving 100% prefix cache in host memory. |
-| `AILA_Q4E_DXGI_BUDGET` | bool | `true` | Query Windows DXGI `LocalBudget - OtherProcessUsage` at load so `ExpertCache` and auto-tiered KV resident slots adapt to real available VRAM without WDDM paging. |
-| `AILA_Q4E_AUTO_DECODE_TRIM` | bool | `true` | Automatically trim `phase_scratch` back to `64` rows at the end of prefill (`TrimDecodeRuntimeBuffers`) when DXGI available VRAM drops below `AILA_Q4E_DECODE_TRIM_TRIGGER_MB`. |
-| `AILA_Q4E_DECODE_TRIM_TRIGGER_MB` | int | `2048` | DXGI available VRAM threshold (MiB) below which `AILA_Q4E_AUTO_DECODE_TRIM` releases large prefill workspace before decode. |
+| `AILA_Q4E_IDLE_SESSION_OFFLOAD` | bool | `auto` (`true` when `max_seq_len >= 4096`) | Automatically suspend excess idle (unleased) `Qwen4Exp` sessions and their MTP draft state from GPU VRAM to host RAM whenever GPU-resident sessions would exceed the admitted residency budget (`AILA_Q4E_RESIDENT_SESSIONS`, default `1` under `--sessions 1` / `AILA_Q4E_TWO_CHAT_CACHE=1`), preserving 100% prefix cache in host memory. |
+| `AILA_Q4E_RESIDENT_SESSIONS` | int | `auto` (`1` for `--sessions 1` or `AILA_Q4E_TWO_CHAT_CACHE=1`, otherwise `--sessions` clamped to VRAM headroom) | Number of `Qwen4Exp` sessions to keep simultaneously resident in GPU VRAM. Reserves session state VRAM upfront before sizing `ExpertCache` and KV auto-tiering, preventing VRAM oversubscription and `SessionOffload` suspend/resume thrashing under `--sessions > 1`. Set `1` to maximize GPU expert slots and offload idle peers. |
+| `AILA_Q4E_DXGI_BUDGET` | bool | `true` | Query live local VRAM budget & usage (`DXGI LocalBudget - OtherProcessUsage` on Windows; Level Zero Sysman `zesMemoryGetState` on Linux) at load so `ExpertCache` and auto-tiered KV resident slots adapt to real available VRAM. |
+| `AILA_Q4E_AUTO_DECODE_TRIM` | bool | `true` | Automatically trim `phase_scratch` back to `64` rows at the end of prefill (`TrimDecodeRuntimeBuffers`) when live available VRAM (Windows DXGI / Linux Sysman) drops below `AILA_Q4E_DECODE_TRIM_TRIGGER_MB`. |
+| `AILA_Q4E_DECODE_TRIM_TRIGGER_MB` | int | `2048` | Live available VRAM threshold (MiB) below which `AILA_Q4E_AUTO_DECODE_TRIM` releases large prefill workspace before decode. |
 | `AILA_Q4E_DECODE_TRIM_CAP` | int | `0` | Explicit post-prefill workspace trim capacity (`0` = automatic DXGI trigger only, `>=64` = always trim to this row capacity). |
 | `AILA_Q4E_MTP_BATCH_CATCHUP` | bool | `true` | Batch MTP draft prefill catch-up (`Qwen4ExpMtpDraft::StepBatchKvOnly`) instead of stepping token-by-token inside `AfterForward`. |
 | `AILA_Q4E_DIRECT_STAGE_NO_HOST_WAIT` | bool | `true` | Skip host-side `staging_copy_.wait_and_throw()` when staging directly from `Qwen4ExpHostArena` onto the in-order `copy_q_`. |
@@ -319,7 +320,7 @@ Routed experts are partitioned across two cooperating resident tiers: `Qwen4ExpA
 | `AILA_Q4E_PREFILL_EXPERT_XMX` | bool | `1` | Use batched Aurex grouped GEMM/SwiGLU (`MoeExpertXmx`) for prefill MoE chunks (`count >= AILA_Q4E_PREFILL_EXPERT_XMX_GATE_ROWS`, default `1024`; adaptive band `MIN_M = 64` for `count < 4096` and `192` for `count >= 4096`). |
 | `AILA_Q4E_PREFILL_EXPERT_XMX_COMPACT` | bool | `1` | Zero-padding compact grouped MoE prefill dispatch (`submit_gather_compact` / `submit_scatter_compact` with variable per-expert row offsets directly into Aurex `GroupedSwigluGemmLargeBf16Kernel` and `grouped_gemm_bf16_large_body`). |
 | `AILA_Q4E_CPU_OVERLAP` | bool | `true` | Enable CPU/GPU heterogeneous decode MoE execution: GPU computes resident hot experts while the physical-core-pinned CPU pool computes cold experts from `Qwen4ExpHostArena`. |
-| `AILA_Q4E_CPU_POOL_PIN` | bool | `true` | Pin host decode thread to Core 0, PLE worker to Core 1, `CpuWorker` to Core 2, and `CpuTilePool` workers to Cores 3..N-1. |
+| `AILA_Q4E_CPU_POOL_PIN` | bool | `true` | Pin host decode thread to Core 0, PLE worker to Core 1, `CpuWorker` to Core 2, and `CpuTilePool` workers to Cores 3..N-1 (via `SetThreadGroupAffinity` on Windows and P-core-first `pthread_setaffinity_np` on Linux). |
 | `AILA_Q4E_CPU_POOL_SPIN_US` | int | `500` | Spin duration in microseconds before `CpuTilePool` workers sleep on `workCv_` (lowered from `20000` to cut decode CPU load/thermals ~60% while keeping 96–98% peak throughput). |
 | `AILA_Q4E_CPU_HANDOFF_SPIN_US` | int | `500` | Spin duration in microseconds for `CpuWorker` job handoff before `condition_variable::wait` (lowered from `20000` alongside `AILA_Q4E_CPU_POOL_SPIN_US`). |
 | `AILA_Q4E_CPU_RESULT_HOST_READ` | bool | `true` | Read CPU cold-expert down outputs directly from pinned host USM inside `moe_ordered_accumulate_cpu_host_rows` with by-value route weights. |
@@ -382,7 +383,9 @@ Opt-in external block-parallel speculative drafter for `Qwen4Exp` (`Qwen4-35B-A3
 | `AILA_Q4E_VERIFY_DECODE_PREPARE` | bool | `true` | Replace the 6-launch `split_qgkv + head_rms_norm` sequence on 2..4-row verification windows with two fused `ops::decode_prepare_qgkv_packed_partial` calls. |
 | `AILA_Q4E_PLE_PREFETCH` | bool | `1` | Enable batched OS page prefetch (`PrefetchVirtualMemory` on Windows, `process_madvise`/`madvise(MADV_WILLNEED)` on Linux) for file-backed PLE N-gram shards (automatically skipped when `AILA_Q4E_PLE_HOST_RAM=1`). |
 | `AILA_Q4E_PLE_PREFETCH_MIN` | int | `1` | Minimum token count at which `Qwen4ExpPle::prefetch_gather_pages` issues batched page prefetch (`PrefetchVirtualMemory` on Windows, `process_madvise`/`madvise(MADV_WILLNEED)` on Linux) over per-head PLE NF4 weight/absmax ranges (automatically skipped when `AILA_Q4E_PLE_HOST_RAM=1`). |
-| `AILA_Q4E_PLE_HOST_RAM` | bool | `0` | Opt-in host-RAM offload for the 128 PLE N-gram lookup shards (`--ple-host-ram` / `--no-ple-host-ram` on `Aila.exe` / `AilaServer.exe`, ~11.92 GiB on `Qwen4-35B-A3B`). Requires `>= 4 GiB` remaining physical RAM headroom after `Qwen4ExpHostArena` allocation; when active, eliminates all PLE SSD demand faults and unmaps the PLE SafeTensors shards immediately after load. |
+| `AILA_Q4E_PLE_HOST_RAM` | bool | `0` | Opt-in host-RAM offload for the 128 PLE N-gram lookup shards (`--ple-host-ram` / `--no-ple-host-ram` on `Aila.exe` / `AilaServer.exe`, ~11.92 GiB on `Qwen4-35B-A3B`). Requires `>= 4 GiB` remaining physical RAM headroom after `Qwen4ExpHostArena` allocation (skipped when attaching an existing ready Windows shared arena); when active, eliminates all PLE SSD demand faults and unmaps the PLE SafeTensors shards immediately after load. On Windows, DP/PD workers share a single read-only copy by default (`AILA_Q4E_PLE_SHM=1`); on non-Windows platforms each worker allocates its own private copy. |
+| `AILA_Q4E_PLE_SHM` | bool | `1` | Windows only: share the `--ple-host-ram` N-gram table across `AilaWorker.exe` processes via a named read-only shared memory mapping (`Local\AilaPleArena_<fingerprint>`), avoiding duplicate `11.92 GiB` allocations in DP/PD/multi-GPU modes. Set `0` to fall back to private `VirtualAlloc` per worker. |
+| `AILA_Q4E_PLE_SHM_KEY` | string | *(empty)* | Optional isolation salt hashed into the Windows `Local\AilaPleArena_<fingerprint>` shared memory object name alongside model layout and shard samples. |
 | `AILA_Q4E_XMX_BUCKET_ROUTE` | bool | `true` | Bucket `(token, rank)` by expert once per layer in `O(count * top_k)` instead of rescanning routes per chunk. |
 | `AILA_Q4E_XMX_SINGLE_PLAN_COPY` | bool | `true` | Pack each XMX chunk's `bases + tokens + ranks + slots` into a disjoint slice of pinned host USM and upload in a single `memcpy`. |
 | `AILA_Q4E_GDN_CHUNK_MODE` | int | `1` | GDN prefill mode: `0` = recurrent, `1` = fused FP32 `chunk_scan` (`T = 16`). |
@@ -471,7 +474,7 @@ extra GPU synchronization is added. It changes host timing and is diagnostic
 only. Trace failures stop new shared inference work without skipping cleanup.
 This does not instrument legacy Context users or individual kernels. The HTTP
 runner enables it only via `--mode probe --execution-trace`, otherwise removes
-an inherited path. See [execution-tracing.md](execution-tracing.md).
+an inherited path. See [resources-and-tracing.md](resources-and-tracing.md).
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
@@ -511,3 +514,33 @@ an inherited path. See [execution-tracing.md](execution-tracing.md).
 | `AILA_NO_MROPE` | bool | `false` | Disable multimodal rotary position IDs for embedded media inputs. Debug/compatibility use only |
 | `AILA_YOLO_DUMP_DIR` | directory path | empty | Directory to dump YOLO detector debug visualizations and intermediate predictions |
 
+---
+
+## Multi-GPU (PP / DP / PD)
+
+See [multi-gpu.md](multi-gpu.md) for deployment examples, mutual-exclusion rules, and dual-A770 benchmarks.
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| `AILA_PP_DEVICES` | string | unset | Comma-separated GPU indices for pipeline parallelism on `Qwen4Exp` (e.g. `0,1`); CLI equivalent `--pp-devices`. |
+| `AILA_PP_SPLIT` | string | auto (even) | Comma-separated per-stage layer counts for PP (e.g. `20,20`); CLI equivalent `--pp-split`. |
+| `AILA_PP_PREFILL_MICRO_CHUNK` | int | `-1` (auto) | Prefill micro-chunk size for PP double-buffered pipelining (`0` disables); CLI equivalent `--pp-prefill-micro-chunk`. |
+| `AILA_PP_PINGPONG` | bool | `1` | Enable PP ping-pong scheduling across stages. |
+| `AILA_PP_SPEC_PINGPONG` | bool | `1` | Enable PP ping-pong scheduling during speculative decoding. |
+| `AILA_PP_SHARED_CTX` | bool | platform default | Allow shared Level Zero context across PP stages. |
+| `AILA_PP_PROFILE` | bool | `0` | Emit per-stage PP timing diagnostics. |
+| `AILA_DP_DEVICES` | string | unset | Comma-separated GPU list for `AilaServer` Data Parallelism (e.g. `0,1` or `level_zero:0,level_zero:1`); CLI equivalent `--dp-devices`. |
+| `AILA_DP_PARALLEL_LOAD` | bool | `0` | Set to `1` to launch/load DP workers in parallel instead of sequentially. |
+| `AILA_PD_PREFILL_DEVICES` | string | unset | Prefill-worker GPU list for PD disaggregation (must pair with `AILA_PD_DECODE_DEVICES`); CLI equivalent `--pd-prefill-devices`. |
+| `AILA_PD_DECODE_DEVICES` | string | unset | Decode-worker GPU list for PD disaggregation (must pair with `AILA_PD_PREFILL_DEVICES`); CLI equivalent `--pd-decode-devices`. |
+| `AILA_PD_MIN_PREFILL_TOKENS` | int | `256` | Smart hybrid routing threshold for PD: uncached prompt tokens `< N` stay on D-worker; CLI equivalent `--pd-min-prefill-tokens`. |
+| `AILA_PD_PREFILL_SESSIONS` | int | `1` | Per P-worker concurrent session cap (`1..4`, clamped to `--sessions`). |
+| `AILA_PD_QUEUE_TIMEOUT_MS` | int | `120000` | P-worker queue wait timeout in milliseconds before falling back to D-worker. |
+| `AILA_PD_SHM_POOL` | bool | `1` | Enable pre-faulted reusable SHM pool (default slot `256 MiB`, max `512 MiB` × 4 slots) on P-workers and persistent read-only LRU mapping cache (capped at 4 slots, stale generation eviction) on D-workers (`0` falls back to per-request SHM segments). |
+| `AILA_PD_PREWARM_DECODE_SESSIONS` | int | `1` | Number of empty idle sessions pre-created at startup on each PD D-worker (and 1 on each P-worker when `> 0`) to eliminate first-request `CreateSession` allocation latency (`0` disables prewarm). |
+| `AILA_PD_DRAFT_SYNC` | bool | `1` | Keep MTP / DFlash 2 drafters enabled on PD P-workers (forcing `AILA_DFLASH2_GPU_CODEBOOKS=0`) and append draft KV state to `PdTransferHeader` v1 transfers so D-workers keep speculative decoding active after handoff (`0` disables drafter loading on P-workers). |
+| `AILA_ALLOW_UNSUPPORTED_GPU` | bool | `0` | Override default rejection for unsupported GPU architectures (Xe2/Battlemage, other Intel dGPUs, non-Intel GPUs) and `< 7 GiB` DG2 cards in multi-GPU PP. Cross-architecture PP remains rejected. |
+| `AILA_ALLOW_IGPU` | bool | `0` | Override default rejection when an integrated GPU (iGPU) is explicitly selected. |
+| `AILA_ALLOW_VIRTUAL_PP` | bool | `0` | Allow duplicate GPU indices in `--pp-devices` / `AILA_PP_DEVICES` for single-card virtual multi-stage PP debugging. |
+| `AILA_ALLOW_DUPLICATE_DEVICES` | bool | `0` | Allow duplicate selectors in `--dp-devices` or overlapping P/D selectors in `--pd-prefill-devices` / `--pd-decode-devices` (testing only). |
+| `AILA_SKIP_PCIE_PROBE` | bool | `0` | Skip the lightweight startup `16 MiB` H2D/D2H host-pinned PCIe bandwidth probe in multi-GPU modes. |

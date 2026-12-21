@@ -65,6 +65,34 @@ private:
     std::optional<std::string> saved_;
 };
 
+// Temporarily sets a single environment variable while launching a worker process.
+class ScopedProcessEnv {
+public:
+    ScopedProcessEnv(std::string name, std::string_view value)
+        : lock_(WorkerLaunchEnvMutex()), name_(std::move(name)) {
+        saved_ = ReadProcessEnvUtf8(name_.c_str());
+        if (!value.empty()) {
+            SetProcessEnvUtf8(name_.c_str(), std::string(value));
+        } else {
+            UnsetProcessEnvUtf8(name_.c_str());
+        }
+    }
+    ScopedProcessEnv(const ScopedProcessEnv&) = delete;
+    ScopedProcessEnv& operator=(const ScopedProcessEnv&) = delete;
+    ~ScopedProcessEnv() {
+        if (saved_.has_value()) {
+            SetProcessEnvUtf8(name_.c_str(), *saved_);
+        } else {
+            UnsetProcessEnvUtf8(name_.c_str());
+        }
+    }
+
+private:
+    std::unique_lock<std::recursive_mutex> lock_;
+    std::string name_;
+    std::optional<std::string> saved_;
+};
+
 // The server publishes AILA_DFLASH2_MODEL (and its QUANT/GPU_CODEBOOKS
 // companions) into its own process environment for the LLM worker. Media
 // workers (ASR/align/TTS/YOLO) inherit that environment, and the legacy
@@ -102,6 +130,89 @@ private:
     std::unique_lock<std::recursive_mutex> lock_;
     std::vector<std::pair<std::string, std::optional<std::string>>> saved_;
 };
+
+
+// PD Prefill workers only run prefill-only forward passes and state export;
+// disable MTP / DFlash2 draft model loading on P-workers so maximum VRAM goes
+// to the expert cache and prefill scratch without affecting D-workers.
+class ScopedPdPrefillEnv {
+public:
+    ScopedPdPrefillEnv()
+        : lock_(WorkerLaunchEnvMutex()) {
+        const bool syncDraft = aila::env::read_flag("AILA_PD_DRAFT_SYNC", true);
+        if (syncDraft) {
+            // Keep MTP / DFlash2 enabled on P-workers so draft KV state can be
+            // exported across cards alongside target KV. Force DFlash2 selector
+            // codebooks onto host RAM because P-workers never run candidate selection.
+            static constexpr std::string_view key = "AILA_DFLASH2_GPU_CODEBOOKS";
+            saved_.emplace_back(std::string(key), ReadProcessEnvUtf8(key));
+            SetProcessEnvUtf8(key, "0");
+            return;
+        }
+        static constexpr std::string_view kUnsetKeys[] = {
+            "AILA_DFLASH2_MODEL",
+            "AILA_DFLASH2_QUANT",
+            "AILA_DFLASH2_GPU_CODEBOOKS",
+        };
+        for (const std::string_view key : kUnsetKeys) {
+            saved_.emplace_back(std::string(key), ReadProcessEnvUtf8(key));
+            UnsetProcessEnvUtf8(key);
+        }
+        static constexpr std::pair<std::string_view, std::string_view> kSetKeys[] = {
+            {"AILA_Q4E_SERVER_MTP", "0"},
+            {"AILA_Q4E_MTP_DRAFT", "0"},
+        };
+        for (const auto& [key, val] : kSetKeys) {
+            saved_.emplace_back(std::string(key), ReadProcessEnvUtf8(key));
+            SetProcessEnvUtf8(key, val);
+        }
+    }
+    ScopedPdPrefillEnv(const ScopedPdPrefillEnv&) = delete;
+    ScopedPdPrefillEnv& operator=(const ScopedPdPrefillEnv&) = delete;
+    ~ScopedPdPrefillEnv() {
+        for (const auto& [key, value] : saved_) {
+            if (value.has_value()) {
+                SetProcessEnvUtf8(key, *value);
+            } else {
+                UnsetProcessEnvUtf8(key);
+            }
+        }
+    }
+
+private:
+    std::unique_lock<std::recursive_mutex> lock_;
+    std::vector<std::pair<std::string, std::optional<std::string>>> saved_;
+};
+
+
+inline bool ShouldOffloadToPdPrefill(size_t promptTokens,
+                                     size_t bestDecodeLcp,
+                                     size_t bestPrefillLcp,
+                                     size_t pdMinPrefillTokens) noexcept {
+    if (promptTokens < 2 || bestDecodeLcp >= promptTokens) return false;
+    const size_t uncachedForDecode = promptTokens - bestDecodeLcp;
+    if (uncachedForDecode < pdMinPrefillTokens) return false;
+    // If D-worker already holds a longer prefix cache than P-worker, avoid
+    // discarding D-worker's warm cache to recompute from scratch on P-worker
+    // unless the uncached suffix is at least as large as D-worker's cached prefix.
+    if (bestDecodeLcp > 0 && bestPrefillLcp < bestDecodeLcp &&
+        uncachedForDecode < bestDecodeLcp) {
+        return false;
+    }
+    return true;
+}
+
+inline bool IsStrongPrefixCacheMatch(size_t lcp, size_t cachedLen,
+                                     uint64_t minPercent = 90,
+                                     size_t longPrefixMinTokens = 512,
+                                     uint64_t longPrefixMinPercent = 50) noexcept {
+    if (cachedLen == 0 || lcp == 0) return false;
+    if (static_cast<uint64_t>(lcp) * 100ULL >= static_cast<uint64_t>(cachedLen) * minPercent) {
+        return true;
+    }
+    return lcp >= longPrefixMinTokens &&
+           static_cast<uint64_t>(lcp) * 100ULL >= static_cast<uint64_t>(cachedLen) * longPrefixMinPercent;
+}
 
 inline bool prefix_diag_enabled() {
     static const bool enabled = [] {
@@ -175,11 +286,18 @@ inline std::string ContentTypeBase(std::string_view raw) {
 // Continuous drain of IPC v2 worker logs into ServerLog (and optional diagnostic file).
 class WorkerLogCapture {
 public:
-    explicit WorkerLogCapture(std::shared_ptr<runtime::InferenceClient> client) {
+    explicit WorkerLogCapture(std::shared_ptr<runtime::InferenceClient> client,
+                              std::string logSource = "worker:llm",
+                              std::string diagnosticFileSuffix = {})
+        : source(std::move(logSource)) {
         if (!client) return;
         const auto path = aila::env::read_string("AILA_SERVER_WORKER_LOG", "");
         if (!path.empty()) {
-            file.open(std::filesystem::u8path(path), std::ios::binary);
+            std::filesystem::path diagPath = std::filesystem::u8path(path);
+            if (!diagnosticFileSuffix.empty()) {
+                diagPath += diagnosticFileSuffix;
+            }
+            file.open(diagPath, std::ios::binary);
             if (!file) throw std::runtime_error("Cannot open worker diagnostic log");
         }
         const int initLevel = std::max(0, static_cast<int>(DefaultServerLog().Level()));
@@ -192,7 +310,7 @@ public:
                     dropped = entry.droppedLogs;
                     if (entry.event) {
                         DefaultServerLog().Log(
-                            ClampWorkerLogLevel(entry.event->level), "worker:llm", entry.event->message);
+                            ClampWorkerLogLevel(entry.event->level), source, entry.event->message);
                         if (file.is_open()) file << entry.event->message << '\n';
                     }
                     if (entry.status == runtime::InferenceReadStatus::Closed ||
@@ -200,17 +318,18 @@ public:
                 }
                 if (file.is_open()) file << "[WorkerLogCapture] host_dropped=" << dropped << '\n';
                 if (dropped > 0) {
-                    DefaultServerLog().Warn("worker:llm",
+                    DefaultServerLog().Warn(source,
                         "Host log queue dropped " + std::to_string(dropped) + " worker log entry(ies)");
                 }
             } catch (const std::exception& e) {
                 if (file.is_open()) file << "[WorkerLogCapture] error=" << e.what() << '\n';
-                DefaultServerLog().Warn("worker:llm", std::string("Log reader stopped: ") + e.what());
+                DefaultServerLog().Warn(source, std::string("Log reader stopped: ") + e.what());
             }
         });
     }
     ~WorkerLogCapture() { stopping.store(true); if (reader.joinable()) reader.join(); }
 private:
+    std::string source;
     std::ofstream file;
     std::atomic<bool> stopping{false};
     std::thread reader;
@@ -260,5 +379,44 @@ private:
     std::vector<std::thread> threads;
     bool stopping = false;
 };
+
+
+struct PpTopologyInfo {
+    std::vector<std::string> devices;
+    std::string stageLayers;
+    bool Enabled() const noexcept { return devices.size() >= 2; }
+};
+
+template <typename MapT>
+inline PpTopologyInfo ReadPpTopologyEnv(const MapT& envMap) {
+    PpTopologyInfo info;
+    std::optional<std::string> devs;
+    auto it = envMap.find("AILA_PP_DEVICES");
+    if (it != envMap.end() && !it->second.empty()) {
+        devs = it->second;
+    } else {
+        devs = ReadProcessEnvUtf8("AILA_PP_DEVICES");
+    }
+    if (devs && !devs->empty()) {
+        size_t start = 0;
+        while (start <= devs->size()) {
+            const size_t comma = devs->find(',', start);
+            const size_t end = (comma == std::string::npos) ? devs->size() : comma;
+            std::string_view part(devs->data() + start, end - start);
+            while (!part.empty() && std::isspace(static_cast<unsigned char>(part.front()))) part.remove_prefix(1);
+            while (!part.empty() && std::isspace(static_cast<unsigned char>(part.back()))) part.remove_suffix(1);
+            if (!part.empty()) info.devices.emplace_back(part);
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
+    }
+    auto itLayers = envMap.find("AILA_PP_SPLIT");
+    if (itLayers != envMap.end() && !itLayers->second.empty()) {
+        info.stageLayers = itLayers->second;
+    } else if (auto procLayers = ReadProcessEnvUtf8("AILA_PP_SPLIT"); procLayers && !procLayers->empty()) {
+        info.stageLayers = *procLayers;
+    }
+    return info;
+}
 
 } // namespace aila::server::detail

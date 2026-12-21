@@ -2,6 +2,7 @@
 #include "Qwen4ExpL0Decode.hpp"
 #include "Qwen4ExpMtpRuntime.hpp"
 #include "../core/AurexBridge.hpp"
+#include "../core/GpuTopologyGuard.hpp"
 #include "../ops/CpuTilePool.hpp"
 #include "../memory/SessionMemory.hpp"
 #include "../ops/QsaIndexerOps.hpp"
@@ -79,6 +80,11 @@ Qwen4ExpBnb4Backend::~Qwen4ExpBnb4Backend() {
         export_enabled_ = false;
         export_path_.clear();
     }
+    if (pp_transport_) {
+        pp_transport_->Abort("Qwen4ExpBnb4Backend shutting down");
+        pp_transport_.reset();
+    }
+    pp_peers_.clear();
     expert_executor_.AbortResidentCold();
     free_pinned_host_buffers();
     if (resident_selected_host_ && context_) context_->free_host(resident_selected_host_);
@@ -120,6 +126,11 @@ void Qwen4ExpBnb4Backend::PrepareDecodeVerification(Context& ctx) {
         verify_weights_ = Tensor::allocate(ctx, {4LL * top_k}, aila::DType::f32);
     if (!buf_.logits.valid() || buf_.logits.shape(0) < 4)
         buf_.logits = Tensor::allocate(ctx, {4LL, static_cast<int64_t>(cfg_.vocab_size)}, aila::DType::bf16);
+    if (is_pipeline_head()) {
+        for (auto& peer : pp_peers_) {
+            peer.backend->PrepareDecodeVerification(*peer.ctx);
+        }
+    }
 }
 
 void Qwen4ExpBnb4Backend::free_pinned_host_buffers() {
@@ -230,6 +241,111 @@ bool Qwen4ExpBnb4Backend::load(
     hidden_size_ = cfg_.hidden_size;
     max_seq_len_ = max_seq_len;
 
+    // Pipeline Parallelism (PP) discovery on the head stage (stage_id == 0, default config).
+    std::vector<int> pp_device_indices;
+    std::vector<int> pp_layer_splits;
+    if (!stage_cfg_.is_pipeline()) {
+        const std::string pp_devs_raw = aila::env::read_string("AILA_PP_DEVICES", "");
+        if (!pp_devs_raw.empty()) {
+            size_t pos = 0;
+            while (pos < pp_devs_raw.size()) {
+                size_t comma = pp_devs_raw.find(',', pos);
+                std::string tok = pp_devs_raw.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                while (!tok.empty() && (tok.front() == ' ' || tok.front() == '	')) tok.erase(tok.begin());
+                while (!tok.empty() && (tok.back() == ' ' || tok.back() == '	')) tok.pop_back();
+                if (!tok.empty()) {
+                    pp_device_indices.push_back(std::stoi(tok));
+                }
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+            if (pp_device_indices.size() >= 2) {
+                const auto all_gpus = Context::enumerate_gpu_devices(/*discrete_only=*/false);
+                const auto all_profiles = Context::to_profiles(all_gpus);
+                const auto topo = aila::multigpu::ValidatePpTopology(
+                    pp_device_indices,
+                    all_profiles,
+                    aila::env::read_flag("AILA_ALLOW_UNSUPPORTED_GPU", false),
+                    aila::env::read_flag("AILA_ALLOW_IGPU", false),
+                    aila::env::read_flag("AILA_ALLOW_VIRTUAL_PP", false));
+                if (!topo.ok) {
+                    if (error_message) *error_message = topo.error;
+                    return false;
+                }
+                for (const auto& w : topo.warnings) {
+                    AILA_LOG_WARN("[Qwen4Exp PP] %s", w.c_str());
+                }
+                const int stages = static_cast<int>(pp_device_indices.size());
+                const std::string pp_split_raw = aila::env::read_string("AILA_PP_SPLIT", "");
+                if (!pp_split_raw.empty()) {
+                    size_t spos = 0;
+                    while (spos < pp_split_raw.size()) {
+                        size_t comma = pp_split_raw.find(',', spos);
+                        std::string tok = pp_split_raw.substr(spos, comma == std::string::npos ? std::string::npos : comma - spos);
+                        while (!tok.empty() && (tok.front() == ' ' || tok.front() == '	')) tok.erase(tok.begin());
+                        while (!tok.empty() && (tok.back() == ' ' || tok.back() == '	')) tok.pop_back();
+                        if (!tok.empty()) pp_layer_splits.push_back(std::stoi(tok));
+                        if (comma == std::string::npos) break;
+                        spos = comma + 1;
+                    }
+                }
+                if (static_cast<int>(pp_layer_splits.size()) != stages) {
+                    std::vector<uint64_t> stage_vram(static_cast<size_t>(stages), 0);
+                    for (int s = 0; s < stages; ++s) {
+                        const int d = pp_device_indices[static_cast<size_t>(s)];
+                        if (d >= 0 && static_cast<size_t>(d) < all_profiles.size()) {
+                            stage_vram[static_cast<size_t>(s)] = all_profiles[static_cast<size_t>(d)].vram_bytes;
+                        }
+                    }
+                    const bool auto_dflash2 = !aila::env::read_string("AILA_DFLASH2_MODEL", "").empty();
+                    const bool auto_mtp = !auto_dflash2 &&
+                        (aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false) ||
+                         aila::env::read_flag("AILA_Q4E_SERVER_MTP", false));
+                    pp_layer_splits = aila::multigpu::ComputeVramWeightedPpSplit(
+                        cfg_.num_hidden_layers, stage_vram, auto_dflash2 || auto_mtp);
+                    std::string split_str;
+                    for (size_t s = 0; s < pp_layer_splits.size(); ++s) {
+                        if (s > 0) split_str += ", ";
+                        split_str += std::to_string(pp_layer_splits[s]);
+                    }
+                    AILA_LOG_INFO("[Qwen4Exp PP] Auto layer split (spec_tail=%s): [%s]",
+                                  auto_dflash2 ? "DFlash2" : (auto_mtp ? "MTP" : "none"),
+                                  split_str.c_str());
+                }
+                int sum_layers = 0;
+                for (int n : pp_layer_splits) {
+                    if (n <= 0) {
+                        if (error_message) *error_message = "AILA_PP_SPLIT entries must be positive";
+                        return false;
+                    }
+                    sum_layers += n;
+                }
+                if (sum_layers != cfg_.num_hidden_layers) {
+                    if (error_message) {
+                        *error_message = "AILA_PP_SPLIT sum (" + std::to_string(sum_layers) +
+                                         ") does not match num_hidden_layers (" +
+                                         std::to_string(cfg_.num_hidden_layers) + ")";
+                    }
+                    return false;
+                }
+                int share_count_0 = 0;
+                for (int d : pp_device_indices) {
+                    if (d == pp_device_indices[0]) ++share_count_0;
+                }
+                stage_cfg_.stage_id = 0;
+                stage_cfg_.stage_count = stages;
+                stage_cfg_.layer_begin = 0;
+                stage_cfg_.layer_end = pp_layer_splits[0];
+                stage_cfg_.vram_share_divisor = std::max(1, share_count_0);
+                AILA_LOG_INFO("[Qwen4Exp PP] Head Stage 0/%d configured: layers=[%d,%d) dev=%d vram_divisor=%d",
+                              stages, stage_cfg_.layer_begin, stage_cfg_.layer_end,
+                              pp_device_indices[0], stage_cfg_.vram_share_divisor);
+            }
+        }
+    }
+    const int stage_l_begin = stage_layer_begin();
+    const int stage_l_end = stage_layer_end();
+
     full_q_heads_ = cfg_.num_attention_heads;
     full_kv_heads_ = cfg_.num_key_value_heads;
     full_head_dim_ = cfg_.head_dim;
@@ -331,20 +447,23 @@ bool Qwen4ExpBnb4Backend::load(
         return &weights.get(name);
     };
 
-    AILA_LOG_INFO("[Qwen4Exp] Uploading model embed_tokens and lm_head...");
-    const std::string embed_name = "model.language_model.embed_tokens.weight";
-    static const bool s_host_embed = aila::env::read_flag("AILA_Q4E_HOST_EMBED", true);
-    embed_host_ = s_host_embed ? weights.host_view(embed_name) : HostTensorView{};
-    if (!(embed_host_.valid() && embed_host_.dtype == DT_BF16 && embed_host_.shape.size() == 2 &&
-          embed_host_.shape[1] == hidden_size_)) {
-        embed_host_ = {};
-        embed_weight_ = &weights.upload(embed_name, ctx);
+    if (stage_cfg_.is_first_stage()) {
+        AILA_LOG_INFO("[Qwen4Exp] Stage %d: loading embed_tokens...", stage_cfg_.stage_id);
+        const std::string embed_name = "model.language_model.embed_tokens.weight";
+        static const bool s_host_embed = aila::env::read_flag("AILA_Q4E_HOST_EMBED", true);
+        embed_host_ = s_host_embed ? weights.host_view(embed_name) : HostTensorView{};
+        if (!(embed_host_.valid() && embed_host_.dtype == DT_BF16 && embed_host_.shape.size() == 2 &&
+              embed_host_.shape[1] == hidden_size_)) {
+            embed_host_ = {};
+            embed_weight_ = &weights.upload(embed_name, ctx);
+        }
     }
 
     static const bool s_lm_head_nf4 = aila::env::read_flag("AILA_Q4E_LM_HEAD_NF4", false);
     static const bool s_lm_head_q8 = aila::env::read_flag("AILA_Q4E_LM_HEAD_Q8", true);
     static const bool s_bf16_absmax = aila::env::read_flag("AILA_Q4E_BF16_ABSMAX", true);
     static const bool s_attn_nf4_q8_load = aila::env::read_flag("AILA_Q4E_ATTN_NF4_Q8", false);
+    if (stage_cfg_.is_last_stage()) {
     const HostTensorView lm_head_host = weights.has_host("lm_head.weight") ? weights.host_view("lm_head.weight") : HostTensorView{};
     const bool use_nf4_head = s_lm_head_nf4 && (hidden_size_ % 256) == 0 && cfg_.vocab_size == 248320 &&
         lm_head_host.valid() && lm_head_host.dtype == DT_BF16 && lm_head_host.shape.size() == 2 &&
@@ -408,6 +527,7 @@ bool Qwen4ExpBnb4Backend::load(
         weights.erase("lm_head.weight");
         lm_head_.init(ctx, lm_head_weight_transposed_, hidden_size_, cfg_.vocab_size, /*preprocessed=*/true, /*prepare_gemv=*/false);
     }
+    }
 
     // Hyper-Connection Mixer
     AILA_LOG_INFO("[Qwen4Exp] Loading hyper_connection_mixer...");
@@ -460,10 +580,13 @@ bool Qwen4ExpBnb4Backend::load(
             hc.block_inject_weight.init(ctx, *hc.inject_w, hc_hidden, 4, false);
         }
     };
-    load_hc("model.language_model.hyper_connection_mixer.", mixer_, false);
+    if (stage_cfg_.is_last_stage()) {
+        load_hc("model.language_model.hyper_connection_mixer.", mixer_, false);
+    }
 
     // Layers
-    AILA_LOG_INFO("[Qwen4Exp] Loading %d layers...", cfg_.num_hidden_layers);
+    AILA_LOG_INFO("[Qwen4Exp] Stage %d/%d: loading layers [%d, %d) of %d...",
+                  stage_cfg_.stage_id, stage_cfg_.stage_count, stage_l_begin, stage_l_end, cfg_.num_hidden_layers);
     layers_.resize(cfg_.num_hidden_layers);
     for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
         auto& layer = layers_[i];
@@ -476,6 +599,7 @@ bool Qwen4ExpBnb4Backend::load(
             is_linear = ((i + 1) % 4 != 0);
         }
         layer.is_linear = is_linear;
+        if (i < stage_l_begin || i >= stage_l_end) continue;
 
         load_hc(prefix + "attn_hyper_connection.", layer.attn_hc, true);
         load_hc(prefix + "mlp_hyper_connection.", layer.mlp_hc, true);
@@ -593,10 +717,12 @@ bool Qwen4ExpBnb4Backend::load(
     const int ple_chunk_cap = std::min(
         max_seq_len_,
         std::max(8192, aila::env::read_int("AILA_Q35_PREFILL_CHUNK", 8192)));
-    const int ple_embed_dim = cfg_.ple_embed_dim > 0 ? cfg_.ple_embed_dim : hidden_size_;
-    AILA_LOG_INFO("[Qwen4Exp] Initializing PLE (Layer 1, embed_dim=%d, staging_cap=%d)...", ple_embed_dim, ple_chunk_cap);
-    if (!ple_.init(ctx, weights, 1, ple_chunk_cap, cfg_.rms_norm_eps, error_message, ple_embed_dim, /*defer_host_ram_offload=*/true)) {
-        return false;
+    if (stage_cfg_.is_first_stage()) {
+        const int ple_embed_dim = cfg_.ple_embed_dim > 0 ? cfg_.ple_embed_dim : hidden_size_;
+        AILA_LOG_INFO("[Qwen4Exp] Initializing PLE (Layer 1, embed_dim=%d, staging_cap=%d)...", ple_embed_dim, ple_chunk_cap);
+        if (!ple_.init(ctx, weights, 1, ple_chunk_cap, cfg_.rms_norm_eps, error_message, ple_embed_dim, /*defer_host_ram_offload=*/true)) {
+            return false;
+        }
     }
 
     // Expert Cache: AILA_Q4E_EXPERT_CACHE_MB, or by default the VRAM left after static weights
@@ -617,31 +743,44 @@ bool Qwen4ExpBnb4Backend::load(
                               aila::env::read_flag("AILA_Q4E_SERVER_MTP", false));
     const auto kv_stream_plan = aila::memory::qwen4exp_kv_stream_plan(max_seq_len_, 0, kv_element_bytes);
     const bool dxgi_budget_enabled = aila::env::read_flag("AILA_Q4E_DXGI_BUDGET", true);
-    const auto dxgi_info = dxgi_budget_enabled ? aila::QueryDxgiLocalVram() : aila::DxgiLocalVramInfo{};
+    std::array<uint8_t, 8> dev_luid{};
+    const bool has_dev_luid = ctx.query_device_luid(dev_luid);
+    const auto dxgi_info = dxgi_budget_enabled
+        ? (has_dev_luid ? aila::QueryDxgiLocalVramByLuid(dev_luid.data()) : aila::QueryDxgiLocalVram())
+        : aila::DxgiLocalVramInfo{};
     size_t auto_vram_ceiling = 0;
     size_t auto_non_kv_reserve = 0;
+    const int env_resident_sessions = aila::env::read_int("AILA_Q4E_RESIDENT_SESSIONS", 0);
+    const size_t requested_resident_sessions = env_resident_sessions > 0
+        ? static_cast<size_t>(env_resident_sessions)
+        : std::max<size_t>(1, requested_resident_sessions_);
+    reserved_resident_sessions_ = requested_resident_sessions;
     resolved_kv_resident_tokens_ = kv_stream_plan.enabled ? kv_stream_plan.residentTokens : 0;
     if (expert_cache_mb > 0) {
         expert_cache_bytes = static_cast<size_t>(expert_cache_mb) << 20;
     } else {
         size_t vram = ctx.queue().get_device().get_info<sycl::info::device::global_mem_size>();
         if (ctx.device_allocation_limit() > 0) vram = std::min(vram, ctx.device_allocation_limit());
-        const size_t full_layers = static_cast<size_t>(
-            std::count_if(layers_.begin(), layers_.end(), [](const Qwen4ExpLayer& l) { return !l.is_linear; }));
-        const size_t linear_layers = layers_.size() - full_layers;
+        const size_t total_full_layers = std::max<size_t>(1, static_cast<size_t>(cfg_.num_hidden_layers) / 4u);
+        size_t full_layers = 0;
+        size_t linear_layers = 0;
+        for (int l = stage_l_begin; l < stage_l_end; ++l) {
+            if (layers_[static_cast<size_t>(l)].is_linear) ++linear_layers;
+            else ++full_layers;
+        }
         const size_t device_kv_cap = kv_stream_plan.enabled
             ? static_cast<size_t>(kv_stream_plan.residentTokens)
             : static_cast<size_t>(max_seq_len_);
         const auto kv_layout = aila::memory::qwen4exp_kv_bytes(
             cfg_, device_kv_cap, kv_element_bytes);
-        const size_t kv_bytes = kv_layout.kv;
-        const size_t kv_scale_bytes = kv_layout.scales;
+        const size_t kv_bytes = (kv_layout.kv / total_full_layers) * full_layers;
+        const size_t kv_scale_bytes = (kv_layout.scales / total_full_layers) * full_layers;
         const size_t kv_stream_map_bytes = kv_stream_plan.enabled
             ? full_layers * aila::memory::qwen4exp_kv_stream_map_bytes_per_layer(
                 kv_stream_plan.blockCount, kv_stream_plan.slotCount)
             : 0;
         const size_t indexer_k_bytes = full_layers * cfg_.indexer_head_dim * sizeof(bf16) * static_cast<size_t>(max_seq_len_);
-        const bool tail_only_indexer_k = kv_stream_plan.enabled && aila::env::read_flag("AILA_QSA_COMPRESSED_K", true);
+        const bool tail_only_indexer_k = aila::memory::qwen4exp_tail_only_indexer_k(max_seq_len_, kv_stream_plan.enabled);
         const size_t device_indexer_k_bytes = tail_only_indexer_k
             ? (full_layers * 8u * cfg_.indexer_head_dim * sizeof(bf16))
             : (kv_stream_plan.enabled ? 0u : indexer_k_bytes);
@@ -651,42 +790,55 @@ bool Qwen4ExpBnb4Backend::load(
             (static_cast<size_t>(linear_kv_heads_) * 128u * 128u + 3u * static_cast<size_t>(linear_qkv_dim_)) * sizeof(float);
         const size_t non_kv_session_state = device_indexer_k_bytes + indexer_compressed_k_bytes + recurrent_bytes;
         const size_t total_session_state = kv_bytes + kv_scale_bytes + kv_stream_map_bytes + non_kv_session_state;
+        const int raw_reserve_mb = aila::env::read_int("AILA_Q4E_VRAM_RESERVE_MB", 1050);
+        const bool tail_only_reserve = aila::env::read_flag("AILA_Q4E_VRAM_RESERVE_TAIL_ONLY", false);
+        const int effective_reserve_mb =
+            (tail_only_reserve && stage_cfg_.is_pipeline() && !stage_cfg_.is_last_stage())
+                ? 1050
+                : raw_reserve_mb;
         const size_t max_reserve =
-            static_cast<size_t>(std::max(0, aila::env::read_int("AILA_Q4E_VRAM_RESERVE_MB", 1050))) << 20;
+            static_cast<size_t>(std::max(0, effective_reserve_mb)) << 20;
         const int prefill_chunk_cap = std::min(
             max_seq_len_,
             std::max(64, aila::env::read_int("AILA_Q35_PREFILL_CHUNK", 8192)));
-        size_t mtp_reserve = 0;
+        size_t mtp_shared_reserve = 0;
+        size_t mtp_session_bytes = 0;
         if (mtp_enabled) {
             const int mtp_cap = std::clamp(
                 aila::env::read_int("AILA_Q4E_MTP_MAX_CONTEXT", 262144),
                 2,
                 std::max(2, max_seq_len_));
-            const int mtp_hidden_rows_cap = std::min(mtp_cap, 512);
-            const size_t mtp_hidden_rows_bytes =
-                static_cast<size_t>(mtp_hidden_rows_cap) * static_cast<size_t>(hc_hidden) * sizeof(bf16);
-            const size_t mtp_session_bytes = Qwen4ExpMtpRuntime::SessionBytes(mtp_cap);
+            const size_t ple_ckpt_floats = stage_cfg_.is_first_stage()
+                ? (9u * static_cast<size_t>(hc_hidden)) : 0u;
             const size_t mtp_checkpoint_bytes =
                 (linear_layers * (static_cast<size_t>(linear_kv_heads_) * 128u * 128u + 3u * static_cast<size_t>(linear_qkv_dim_)) +
-                 9u * static_cast<size_t>(hc_hidden)) * sizeof(float);
-            const size_t mtp_runtime_bytes =
+                 ple_ckpt_floats) * sizeof(float);
+            const size_t stage_layers_n = static_cast<size_t>(std::max(1, stage_layer_end() - stage_layer_begin()));
+            const size_t mtp_stage_runtime_bytes =
                 mtp_checkpoint_bytes +
-                static_cast<size_t>(cfg_.num_hidden_layers) * 4u * static_cast<size_t>(linear_all_dim_) * sizeof(bf16) +
-                size_t{4u} * static_cast<size_t>(cfg_.vocab_size) * sizeof(bf16) +
+                stage_layers_n * 4u * static_cast<size_t>(linear_all_dim_) * sizeof(bf16) +
                 (static_cast<size_t>(2) << 20);
-            const int default_draft_slots = (cfg_.num_experts <= 256) ? cfg_.num_experts : 64;
-            const int draft_slots = std::clamp(
-                aila::env::read_int("AILA_Q4E_MTP_DRAFT_SLOTS", default_draft_slots),
-                std::min(cfg_.num_experts, 64), cfg_.num_experts);
-            const size_t extra_draft_slots = static_cast<size_t>(std::max(0, draft_slots - 64));
-            const size_t draft_slot_bytes =
-                size_t(3) * static_cast<size_t>(cfg_.moe_intermediate_size) * static_cast<size_t>(hidden_size_ / 2) +
-                size_t(3) * static_cast<size_t>(cfg_.moe_intermediate_size) * static_cast<size_t>(hidden_size_ / 64);
-            const size_t mtp_draft_base = ((cfg_.num_experts == 512)
-                ? (static_cast<size_t>(705) << 20)
-                : (static_cast<size_t>(160) << 20)) + extra_draft_slots * draft_slot_bytes;
-            mtp_reserve = mtp_draft_base + mtp_hidden_rows_bytes +
-                mtp_session_bytes + mtp_runtime_bytes;
+            if (stage_cfg_.is_last_stage()) {
+                const int mtp_hidden_rows_cap = std::min(mtp_cap, 512);
+                const size_t mtp_hidden_rows_bytes =
+                    static_cast<size_t>(mtp_hidden_rows_cap) * static_cast<size_t>(hc_hidden) * sizeof(bf16);
+                mtp_session_bytes = Qwen4ExpMtpRuntime::SessionBytes(mtp_cap);
+                const int default_draft_slots = (cfg_.num_experts <= 256) ? cfg_.num_experts : 64;
+                const int draft_slots = std::clamp(
+                    aila::env::read_int("AILA_Q4E_MTP_DRAFT_SLOTS", default_draft_slots),
+                    std::min(cfg_.num_experts, 64), cfg_.num_experts);
+                const size_t extra_draft_slots = static_cast<size_t>(std::max(0, draft_slots - 64));
+                const size_t draft_slot_bytes =
+                    size_t(3) * static_cast<size_t>(cfg_.moe_intermediate_size) * static_cast<size_t>(hidden_size_ / 2) +
+                    size_t(3) * static_cast<size_t>(cfg_.moe_intermediate_size) * static_cast<size_t>(hidden_size_ / 64);
+                const size_t mtp_draft_base = ((cfg_.num_experts == 512)
+                    ? (static_cast<size_t>(705) << 20)
+                    : (static_cast<size_t>(160) << 20)) + extra_draft_slots * draft_slot_bytes;
+                mtp_shared_reserve = mtp_draft_base + mtp_hidden_rows_bytes + mtp_stage_runtime_bytes +
+                    size_t{4u} * static_cast<size_t>(cfg_.vocab_size) * sizeof(bf16);
+            } else {
+                mtp_shared_reserve = mtp_stage_runtime_bytes;
+            }
         }
         // Estimate peak workspace allocated by ensure_runtime_buffers(prefill_chunk_cap)
         // plus WarmupPrefillKernels (linear_scratch_.weight_bf16 + xmx_scratch_)
@@ -781,22 +933,43 @@ bool Qwen4ExpBnb4Backend::load(
                 effective_vram_ceiling / (1024.0 * 1024.0));
         }
 
-        const size_t reserve = total_session_state + mtp_reserve + workspace_reserve;
+        if (stage_cfg_.vram_share_divisor > 1) {
+            effective_vram_ceiling /= static_cast<size_t>(stage_cfg_.vram_share_divisor);
+        }
         const size_t min_bytes = static_cast<size_t>(1024) << 20;
-        const size_t used = ctx.current_allocated_bytes() + reserve;
-        expert_cache_bytes = effective_vram_ceiling > used + min_bytes
-            ? effective_vram_ceiling - used
-            : min_bytes;
+        const size_t per_session_vram = total_session_state + mtp_session_bytes;
+        const size_t fixed_reserve = mtp_shared_reserve + workspace_reserve;
+        const auto residency_plan = aila::memory::qwen4exp_plan_session_residency(
+            requested_resident_sessions,
+            effective_vram_ceiling,
+            ctx.current_allocated_bytes(),
+            fixed_reserve,
+            per_session_vram,
+            min_bytes);
+        reserved_resident_sessions_ = residency_plan.admittedSessions;
+        expert_cache_bytes = residency_plan.expertCacheBytes;
         auto_vram_ceiling = effective_vram_ceiling;
-        auto_non_kv_reserve = non_kv_session_state + mtp_reserve + workspace_reserve;
+        auto_non_kv_reserve =
+            reserved_resident_sessions_ * (non_kv_session_state + mtp_session_bytes) +
+            mtp_shared_reserve + workspace_reserve;
+
+        if (residency_plan.capped) {
+            AILA_LOG_WARN(
+                "[Qwen4Exp] Resident session VRAM reservation capped: requested=%zu admitted=%zu "
+                "per_session=%.1f MB (extra sessions will offload to host RAM when idle)",
+                residency_plan.requestedSessions,
+                residency_plan.admittedSessions,
+                per_session_vram / (1024.0 * 1024.0));
+        }
 
         AILA_LOG_INFO(
             "[Qwen4Exp] Memory Admission Accounting: Total VRAM=%.0f MB, Static Weights=%.1f MB, "
-            "Session State=%.1f MB (KV=%.1f MB element_bytes=%zu kv_scales=%.1f MB, IndexerK=%.1f MB, "
+            "Session State=%zu x %.1f MB (KV=%.1f MB element_bytes=%zu kv_scales=%.1f MB, IndexerK=%.1f MB, "
             "IndexerCompressedK=%.1f MB, Recurrent=%.1f MB), MTP=%.1f MB, Workspace=%.1f MB, "
             "Reserve Headroom=%.0f MB, Expert Cache=%.0f MB",
             vram / (1024.0 * 1024.0),
             ctx.current_allocated_bytes() / (1024.0 * 1024.0),
+            reserved_resident_sessions_,
             total_session_state / (1024.0 * 1024.0),
             kv_bytes / (1024.0 * 1024.0),
             kv_element_bytes,
@@ -804,7 +977,7 @@ bool Qwen4ExpBnb4Backend::load(
             device_indexer_k_bytes / (1024.0 * 1024.0),
             indexer_compressed_k_bytes / (1024.0 * 1024.0),
             recurrent_bytes / (1024.0 * 1024.0),
-            mtp_reserve / (1024.0 * 1024.0),
+            (mtp_shared_reserve + reserved_resident_sessions_ * mtp_session_bytes) / (1024.0 * 1024.0),
             workspace_reserve / (1024.0 * 1024.0),
             max_reserve / (1024.0 * 1024.0),
             expert_cache_bytes / (1024.0 * 1024.0));
@@ -843,6 +1016,8 @@ bool Qwen4ExpBnb4Backend::load(
         embed_host_.ptr = static_cast<const uint8_t*>(resident_embedding_);
     }
     aila::AdaptiveCacheConfig cache_cfg;
+    cache_cfg.layer_begin = stage_l_begin;
+    cache_cfg.layer_end = stage_l_end;
     cache_cfg.num_layers=cfg_.num_hidden_layers;
     cache_cfg.num_experts_per_layer=cfg_.num_experts;
     cache_cfg.hidden_size=hidden_size_;
@@ -934,25 +1109,58 @@ bool Qwen4ExpBnb4Backend::load(
     if (!adaptive_cache_.Allocate(ctx,cache_cfg,error_message)) return false;
     if (kv_stream_plan.enabled && auto_vram_ceiling > 0 &&
         aila::env::read_string("AILA_Q4E_KV_RESIDENT_TOKENS", "").empty()) {
-        const size_t committed = ctx.current_allocated_bytes() + auto_non_kv_reserve;
-        const size_t budget_for_kv = auto_vram_ceiling > committed ? (auto_vram_ceiling - committed) : 0;
-        resolved_kv_resident_tokens_ = aila::memory::qwen4exp_kv_stream_select_auto_resident_tokens(
-            cfg_, max_seq_len_, budget_for_kv, kv_element_bytes);
-        const auto auto_plan = aila::memory::qwen4exp_kv_stream_plan(
-            max_seq_len_, resolved_kv_resident_tokens_, kv_element_bytes);
-        const size_t auto_kv_bytes = aila::memory::qwen4exp_kv_bytes(
-            cfg_, static_cast<size_t>(auto_plan.residentTokens), kv_element_bytes).total();
-        AILA_LOG_INFO(
-            "[Qwen4Exp] KV Streaming AutoTier: budget_for_kv_mb=%.1f resident_tokens=%d n_slots=%d device_kv_mb=%.1f",
-            budget_for_kv / (1024.0 * 1024.0),
-            auto_plan.residentTokens, auto_plan.slotCount,
-            auto_kv_bytes / (1024.0 * 1024.0));
+        size_t stage_full = 0;
+        for (int l = stage_l_begin; l < stage_l_end; ++l) {
+            if (!layers_[static_cast<size_t>(l)].is_linear) ++stage_full;
+        }
+        const size_t total_full = std::max<size_t>(1, static_cast<size_t>(cfg_.num_hidden_layers) / 4u);
+        // If full GPU-resident KV disables kv_stream, ensure_runtime_buffers won't need ws_kv_stage
+        // (~1.04 GB at 512K INT8), so evaluate full-residency feasibility against reclaimed workspace too.
+        const size_t committed_stream = ctx.current_allocated_bytes() + auto_non_kv_reserve;
+        const size_t budget_stream = auto_vram_ceiling > committed_stream ? (auto_vram_ceiling - committed_stream) : 0;
+        const size_t ws_kv_stage_est =
+            2u * size_t(full_kv_heads_) * size_t(max_seq_len_) * size_t(full_head_dim_) * kv_element_bytes +
+            (int8_kv ? 2u * size_t(full_kv_heads_) * size_t(max_seq_len_) * sizeof(float) : 0u);
+        const size_t budget_full_check = budget_stream + ws_kv_stage_est;
+        const size_t full_stage_kv_bytes =
+            (aila::memory::qwen4exp_kv_bytes(cfg_, static_cast<size_t>(max_seq_len_), kv_element_bytes).total() / total_full) *
+            stage_full;
+        bool forced_stream = false;
+        const bool has_stream_env = aila::env::read_flag_if_present("AILA_Q4E_KV_STREAM", &forced_stream);
+        const size_t per_sess_full_budget = budget_full_check / std::max<size_t>(1, reserved_resident_sessions_);
+        if (!(has_stream_env && forced_stream) && full_stage_kv_bytes <= per_sess_full_budget) {
+            resolved_kv_resident_tokens_ = max_seq_len_;
+            AILA_LOG_INFO(
+                "[Qwen4Exp] KV Streaming AutoTier: FULL GPU-RESIDENT KV unlocked! "
+                "stage_full_layers=%zu budget_mb=%.1f resident_sessions=%zu full_kv_per_sess_mb=%.1f (PCIe staging OFF)",
+                stage_full, budget_full_check / (1024.0 * 1024.0),
+                reserved_resident_sessions_, full_stage_kv_bytes / (1024.0 * 1024.0));
+        } else {
+            const size_t per_session_kv_budget =
+                budget_stream / std::max<size_t>(1, reserved_resident_sessions_);
+            resolved_kv_resident_tokens_ = aila::memory::qwen4exp_kv_stream_select_auto_resident_tokens(
+                cfg_, max_seq_len_, per_session_kv_budget, kv_element_bytes, stage_full);
+            const auto auto_plan = aila::memory::qwen4exp_kv_stream_plan(
+                max_seq_len_, resolved_kv_resident_tokens_, kv_element_bytes);
+            const size_t auto_kv_bytes =
+                (aila::memory::qwen4exp_kv_bytes(cfg_, static_cast<size_t>(auto_plan.residentTokens), kv_element_bytes).total() / total_full) *
+                stage_full;
+            AILA_LOG_INFO(
+                "[Qwen4Exp] KV Streaming AutoTier: stage_full_layers=%zu budget_for_kv_mb=%.1f resident_sessions=%zu "
+                "per_session_kv_budget_mb=%.1f resident_tokens=%d n_slots=%d stage_device_kv_mb=%.1f",
+                stage_full, budget_stream / (1024.0 * 1024.0),
+                reserved_resident_sessions_,
+                per_session_kv_budget / (1024.0 * 1024.0),
+                auto_plan.residentTokens, auto_plan.slotCount,
+                auto_kv_bytes / (1024.0 * 1024.0));
+        }
     }
     auto gpu_owners=adaptive_cache_.InitializeResidency(
         profile_hotset ? &initial_ranked_profile : nullptr);
     load_mark("adaptive_cache.Allocate+InitializeResidency");
     aila::HostArenaConfig arena_cfg;
     arena_cfg.num_layers=cfg_.num_hidden_layers; arena_cfg.num_experts_per_layer=cfg_.num_experts;
+    arena_cfg.layer_begin = stage_l_begin; arena_cfg.layer_end = stage_l_end;
     arena_cfg.hidden_size=hidden_size_; arena_cfg.moe_intermediate_size=cfg_.moe_intermediate_size;
     if (!host_arena_.Allocate(ctx,arena_cfg,error_message,gpu_owners)) return false;
     load_mark("host_arena.Allocate");
@@ -960,7 +1168,7 @@ bool Qwen4ExpBnb4Backend::load(
         host_arena_.ResidentExperts(),host_arena_.TotalAllocatedBytes()/double(1ULL<<30),adaptive_cache_.NumGpuSlots());
     if (!host_arena_.LoadFromModelWeights(weights,error_message)) return false;
     load_mark("host_arena.LoadFromModelWeights");
-    if (ple_.maybe_offload_shards_to_host_ram()) {
+    if (stage_cfg_.is_first_stage() && ple_.maybe_offload_shards_to_host_ram()) {
         load_mark("ple.offload_shards_to_host_ram");
     }
     adaptive_cache_.FinishInitialLoad(ctx.queue());
@@ -1040,12 +1248,145 @@ bool Qwen4ExpBnb4Backend::load(
         int(s_dense_xmx), int(s_direct_io), int(aila::env::read_flag("AILA_Q4E_PHASE_SCRATCH", true)),
         adaptive_cache_.StagingSlotsPerBuffer(),
         aila::env::read_string("AILA_Q4E_INLINE_CHECKPOINT", "1").c_str(), prefill_attention_tile_, moe_compact_tile_);
+    // If this is the pipeline head, initialize follower stages (1..S-1) and InterGpuTransport.
+    if (stage_cfg_.stage_id == 0 && pp_device_indices.size() >= 2) {
+        auto gpus = Context::enumerate_gpu_devices(/*discrete_only=*/false);
+        if (gpus.empty()) {
+            if (error_message) *error_message = "Qwen4Exp PP: no Level Zero GPU devices found";
+            return false;
+        }
+        std::vector<sycl::device> stage_devs;
+        stage_devs.reserve(pp_device_indices.size());
+        for (int dev_idx : pp_device_indices) {
+            if (dev_idx < 0 || dev_idx >= static_cast<int>(gpus.size())) {
+                if (error_message) {
+                    *error_message = "Qwen4Exp PP: requested device index " + std::to_string(dev_idx) +
+                                     " out of range (detected " + std::to_string(gpus.size()) + " GPU(s))";
+                }
+                return false;
+            }
+            stage_devs.push_back(gpus[static_cast<size_t>(dev_idx)].device);
+        }
+
+        // Reuse Stage 0's sycl::context whenever target_dev is already a member of
+        // stage0_sycl_ctx (both single-card Virtual PP and real same-driver dual-GPU
+        // created via Context::create_primary_context); fall back to peer contexts otherwise.
+        const sycl::context stage0_sycl_ctx = ctx.queue().get_context();
+        const auto stage0_ctx_devs = stage0_sycl_ctx.get_devices();
+        std::vector<sycl::device> peer_devs(stage_devs.begin() + 1, stage_devs.end());
+        auto peer_sycl_ctxs = Context::build_stage_sycl_contexts(peer_devs);
+
+        pp_peers_.clear();
+        pp_peers_.reserve(pp_device_indices.size() - 1);
+        int cursor = pp_layer_splits[0];
+        for (size_t s = 1; s < pp_device_indices.size(); ++s) {
+            PeerStage peer;
+            peer.device_index = pp_device_indices[s];
+            const sycl::device& target_dev = stage_devs[s];
+#ifdef _WIN32
+            constexpr bool kDefaultSharedCtx = false;
+#else
+            constexpr bool kDefaultSharedCtx = true;
+#endif
+            const bool allow_shared_ctx = aila::env::read_flag("AILA_PP_SHARED_CTX", kDefaultSharedCtx);
+            const bool in_stage0_ctx = allow_shared_ctx &&
+                std::find(stage0_ctx_devs.begin(), stage0_ctx_devs.end(), target_dev) != stage0_ctx_devs.end();
+            const sycl::context& target_sycl_ctx =
+                in_stage0_ctx ? stage0_sycl_ctx : peer_sycl_ctxs[s - 1];
+            peer.ctx = std::make_unique<Context>(target_sycl_ctx, target_dev);
+            peer.weights.borrow_host_index_from(weights, peer.ctx.get());
+            peer.backend = std::make_unique<Qwen4ExpBnb4Backend>();
+            peer.worker = std::make_unique<StageWorker>();
+
+            int share_div = 0;
+            for (size_t k = s; k < pp_device_indices.size(); ++k) {
+                if (pp_device_indices[k] == pp_device_indices[s]) ++share_div;
+            }
+            PipelineStageConfig pcfg{};
+            pcfg.stage_id = static_cast<int>(s);
+            pcfg.stage_count = static_cast<int>(pp_device_indices.size());
+            pcfg.layer_begin = cursor;
+            pcfg.layer_end = cursor + pp_layer_splits[s];
+            pcfg.vram_share_divisor = std::max(1, share_div);
+            cursor += pp_layer_splits[s];
+            peer.backend->SetPipelineStageConfig(pcfg);
+            peer.backend->SetRequestedResidentSessions(requested_resident_sessions_);
+
+            AILA_LOG_INFO("[Qwen4Exp PP] Loading follower Stage %d/%d: layers=[%d,%d) dev=%d (%s) vram_divisor=%d",
+                          pcfg.stage_id, pcfg.stage_count, pcfg.layer_begin, pcfg.layer_end,
+                          peer.device_index, gpus[static_cast<size_t>(peer.device_index)].name.c_str(),
+                          pcfg.vram_share_divisor);
+            if (!peer.backend->load(*peer.ctx, peer.weights, spec, max_seq_len, error_message)) {
+                pp_peers_.clear();
+                return false;
+            }
+            pp_peers_.push_back(std::move(peer));
+        }
+        if (!pp_peers_.empty() && resolved_kv_resident_tokens_ > 0) {
+            int min_res = resolved_kv_resident_tokens_;
+            for (const auto& peer : pp_peers_) {
+                const int pr = peer.backend->ResolvedKvResidentTokens();
+                if (pr > 0) min_res = std::min(min_res, pr);
+            }
+            resolved_kv_resident_tokens_ = min_res;
+            for (auto& peer : pp_peers_) {
+                peer.backend->SetResolvedKvResidentTokens(min_res);
+            }
+        }
+        if (!pp_peers_.empty() && embed_host_.valid()) {
+            // Share Stage 0's locked host embedding table read-only with the tail stage
+            // so tail-mounted MTP / DFlash2 drafters reuse it at zero extra RAM/VRAM.
+            pp_peers_.back().backend->SetSharedEmbedHost(embed_host_);
+        }
+
+        std::vector<Context*> all_ctxs;
+        all_ctxs.reserve(1 + pp_peers_.size());
+        all_ctxs.push_back(&ctx);
+        for (auto& p : pp_peers_) all_ctxs.push_back(p.ctx.get());
+        // Pre-allocate 256 KiB per slot (covers decode batch=4 hidden4 + aux; grows on demand for prefill)
+        pp_transport_ = aila::multigpu::CreateHostPinnedTransport(all_ctxs, 256ull * 1024ull);
+        AILA_LOG_INFO("[Qwen4Exp PP] Pipeline ready: stages=%zu transport=%s boundary0_shared_ctx=%d",
+                      1 + pp_peers_.size(), pp_transport_->Name(),
+                      pp_transport_->UsesSharedContext(0) ? 1 : 0);
+        bool distinct_pp_devs = true;
+        for (size_t i = 0; i < pp_device_indices.size(); ++i) {
+            for (size_t j = i + 1; j < pp_device_indices.size(); ++j) {
+                if (pp_device_indices[i] == pp_device_indices[j]) distinct_pp_devs = false;
+            }
+        }
+        if (distinct_pp_devs && !aila::env::read_flag("AILA_SKIP_PCIE_PROBE", false)) {
+            std::vector<aila::multigpu::PcieBandwidthSample> samples;
+            samples.reserve(1 + pp_peers_.size());
+            auto record_stage = [&](int dev_idx, Context& stage_ctx) {
+                const auto& g = gpus[static_cast<size_t>(dev_idx)];
+                const auto bw = stage_ctx.measure_host_bandwidth_gbps();
+                AILA_LOG_INFO("[Qwen4Exp PP] PCIe probe GPU[%d] '%s' %s (%s) VRAM=%s H2D=%.2f GB/s D2H=%.2f GB/s",
+                              dev_idx, g.name.c_str(),
+                              aila::multigpu::FormatPciId(g.vendor_id, g.device_id).c_str(),
+                              aila::multigpu::GpuArchName(g.arch),
+                              aila::multigpu::FormatGiB(g.global_mem_bytes).c_str(),
+                              bw.first, bw.second);
+                samples.push_back({dev_idx, g.name, bw.first, bw.second});
+            };
+            record_stage(pp_device_indices[0], ctx);
+            for (auto& peer : pp_peers_) {
+                record_stage(peer.device_index, *peer.ctx);
+            }
+            for (const auto& w : aila::multigpu::EvaluatePcieAsymmetry(samples, "pp")) {
+                AILA_LOG_WARN("[Qwen4Exp PP] %s", w.c_str());
+            }
+        }
+    }
     return true;
 }
 
 // ============================================================================
 // Runtime Buffers
 // ============================================================================
+
+void Qwen4ExpBnb4Backend::EnsureStageHidden4Capacity(Context& ctx, int count) {
+    ensure_runtime_buffers(ctx, std::max(1, count));
+}
 
 void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
     // Optional preallocation floor: pay the chunk-8192 phase-scratch growth and
@@ -1101,7 +1442,7 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
     const bool int8_kv = aila::env::read_flag("AILA_KV_QUANT", false) &&
                          aila::env::kv_quant_format_is_int8();
     const size_t kv_elem_bytes = int8_kv ? 1u : sizeof(bf16);
-    const auto kv_stream_plan = aila::memory::qwen4exp_kv_stream_plan(max_seq_len_, 0, kv_elem_bytes);
+    const auto kv_stream_plan = aila::memory::qwen4exp_kv_stream_plan(max_seq_len_, resolved_kv_resident_tokens_, kv_elem_bytes);
     const size_t kv_stage_k_max = (alias_prefill_phases && kv_stream_plan.enabled)
         ? align256(size_t(full_kv_heads_) * size_t(max_seq_len_) * size_t(full_head_dim_) * kv_elem_bytes)
         : 0u;
@@ -1217,7 +1558,7 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
     // QSA Indexer buffers (M2, A3, A4)
     buf_.indexer_qk = phase_at(off_qsa_idx_qk, {attn_cap, indexer_out_dim}, aila::DType::bf16);
     buf_.indexer_q = phase_at(off_qsa_idx_q, {attn_cap, indexer_q_dim}, aila::DType::bf16);
-    if (kv_stream_plan.enabled && aila::env::read_flag("AILA_QSA_COMPRESSED_K", true)) {
+    if (aila::memory::qwen4exp_tail_only_indexer_k(max_seq_len_, kv_stream_plan.enabled)) {
         buf_.indexer_k_stage = Tensor::allocate(ctx, {attn_cap + 4, cfg_.indexer_head_dim}, aila::DType::bf16);
     } else {
         buf_.indexer_k_stage = Tensor{};
@@ -1239,8 +1580,9 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
     // so the curve peaks near 1024. The buffer is bounded by a byte budget rather than a fixed
     // tile count, which keeps qsa_tile_block_scores at 16 MB whatever max_seq is; at max_seq 16384
     // that yields 1024 rows and at max_seq 4096 it yields 4096 rows, clamped to 1024.
-    static const int s_qsa_logits_budget =
-        aila::env::read_int("AILA_QSA_LOGITS_BUDGET_BYTES", 16 * 1024 * 1024);
+    const int default_qsa_budget = (max_seq_len_ > 131072) ? (64 * 1024 * 1024) : (16 * 1024 * 1024);
+    const int s_qsa_logits_budget =
+        aila::env::read_int("AILA_QSA_LOGITS_BUDGET_BYTES", default_qsa_budget);
     const size_t row_bytes = static_cast<size_t>(max_complete_blocks) * sizeof(float);
     int default_tile = 64;
     if (row_bytes > 0) {
@@ -1488,6 +1830,9 @@ void Qwen4ExpBnb4Backend::TrimDecodeRuntimeBuffers(Context& ctx) {
         dxgi_after.valid ? dxgi_after.dedicatedVideoMemoryBytes / (1024.0 * 1024.0) : 0.0,
         dxgi_before.valid ? dxgi_before.availableBytes / (1024.0 * 1024.0) : 0.0,
         dxgi_after.valid ? dxgi_after.availableBytes / (1024.0 * 1024.0) : 0.0);
+    for (auto& peer : pp_peers_) {
+        peer.backend->TrimDecodeRuntimeBuffers(*peer.ctx);
+    }
 }
 
 void Qwen4ExpBnb4Backend::WarmupPrefillKernels(Context& ctx) {
@@ -1505,12 +1850,18 @@ void Qwen4ExpBnb4Backend::WarmupPrefillKernels(Context& ctx) {
         //    Warming linear_all_proj (2560->16480) first pre-allocates linear_scratch_.weight_bf16
         //    to its maximum 84.4 MB size during warmup instead of inside GenerateMessages.
         constexpr int kWarmSeq = 128;
+        int first_linear = -1;
+        int first_full = -1;
+        for (int l = stage_layer_begin(); l < stage_layer_end() && l < static_cast<int>(layers_.size()); ++l) {
+            if (layers_[l].is_linear && first_linear < 0) first_linear = l;
+            if (!layers_[l].is_linear && first_full < 0) first_full = l;
+        }
         Bnb4BitLinear* projections[5] = {
-            &layers_[0].linear_all_proj,
-            &layers_[0].linear_o_proj,
-            &layers_[0].shared_gate_up_proj,
-            &layers_[0].shared_down_proj,
-            layers_.size() > 3 ? &layers_[3].qkv_proj : nullptr
+            first_linear >= 0 ? &layers_[first_linear].linear_all_proj : nullptr,
+            first_linear >= 0 ? &layers_[first_linear].linear_o_proj : nullptr,
+            first_linear >= 0 ? &layers_[first_linear].shared_gate_up_proj : nullptr,
+            first_linear >= 0 ? &layers_[first_linear].shared_down_proj : nullptr,
+            first_full >= 0 ? &layers_[first_full].qkv_proj : nullptr
         };
         for (Bnb4BitLinear* projection : projections) {
             if (!projection || projection->in_features() <= 0 || projection->out_features() <= 0) continue;
@@ -1552,7 +1903,7 @@ void Qwen4ExpBnb4Backend::WarmupPrefillKernels(Context& ctx) {
             const size_t down_off = (x_bytes + 255u) & ~size_t(255u);
             int warm_layer = -1;
             int warm_slot = -1;
-            for (int l = 0; l < static_cast<int>(layers_.size()) && warm_slot < 0; ++l) {
+            for (int l = stage_layer_begin(); l < stage_layer_end() && warm_slot < 0; ++l) {
                 for (int e = 0; e < cfg_.num_experts; ++e) {
                     const int slot = adaptive_cache_.GetSlot(l, e);
                     if (slot >= 0) { warm_layer = l; warm_slot = slot; break; }
@@ -1602,13 +1953,18 @@ void Qwen4ExpBnb4Backend::WarmupPrefillKernels(Context& ctx) {
         }
 
         ctx.synchronize();
-        AILA_LOG_DEBUG("[Warmup] Q4E prefill kernels warmed: dense_onednn=%d (M=%d weight_scratch=%zu B) "
+        AILA_LOG_DEBUG("[Warmup] Q4E prefill kernels warmed (stage=%d/%d): dense_onednn=%d (M=%d weight_scratch=%zu B) "
                       "expert_xmx=%d phase_scratch=%zu B",
+                      stage_cfg_.stage_id, stage_cfg_.stage_count,
                       dense_warmed, kWarmSeq, size_t(linear_scratch_.weight_bf16.size_bytes()),
                       xmx_warmed, scratch_bytes);
     } catch (const std::exception& error) {
         AILA_LOG_WARN("[Warmup] Q4E prefill kernel warmup skipped: %s", error.what());
         try { ctx.queue().wait_and_throw(); } catch (...) {}
+    }
+    for (auto& peer : pp_peers_) {
+        peer.backend->EnsureStageHidden4Capacity(*peer.ctx, 128);
+        peer.backend->WarmupPrefillKernels(*peer.ctx);
     }
 }
 

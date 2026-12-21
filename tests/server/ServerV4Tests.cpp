@@ -1,6 +1,8 @@
+#include "core/GpuTopologyGuard.hpp"
 #include "server/ChatCodec.hpp"
 #include "server/EnvCatalog.hpp"
 #include "server/HttpServer.hpp"
+#include "server/HttpServerHelpers.hpp"
 #include "server/MediaWorkerClient.hpp"
 #include "server/ServerConfig.hpp"
 #include "server/ServerLog.hpp"
@@ -684,6 +686,11 @@ void TestCliUsageAlignmentModelIdAndResolution() {
         if (flag == "--port" || flag == "--sessions" || flag == "--decode-batch-size" || flag == "--reuse-sessions") return "1";
         if (flag == "--cpu-threads") return "4";
         if (flag == "--dflash2-quant") return "nf4";
+        if (flag == "--dp-devices" || flag == "--pp-devices") return "0,1";
+        if (flag == "--pd-prefill-devices" || flag == "--pd-decode-devices") return "0";
+        if (flag == "--pd-min-prefill-tokens") return "256";
+        if (flag == "--pp-split") return "20,20";
+        if (flag == "--pp-prefill-micro-chunk") return "1024";
         if (flag == "--llm-device-selector" || flag == "--media-device-selector") return "level_zero:0";
         if (flag == "--process-priority") return "above_normal";
         if (flag == "--default-temperature") return "0.6";
@@ -1281,6 +1288,20 @@ void TestTelemetryGpuSelection() {
     };
     Expect(SelectPreferredTelemetryGpuIndex(nonIntel) == std::optional<size_t>(2),
            "Non-Intel fallback must pick largest hardware VRAM and ignore software adapters");
+
+    // Multi-GPU selection returns all discrete GPUs in the top Intel tier
+    const std::vector<TelemetryGpuCandidate> dualA770WithIgpuAndWarp = {
+        {0x1414u, 64ULL * GiB, true, "Microsoft Basic Render Driver", "luid_0x00000000_0x00000001"},
+        {0x8086u, 512ULL * (1ULL << 20), false, "Intel UHD Graphics", "luid_0x00000000_0x00000002"},
+        {0x8086u, 16ULL * GiB, false, "Intel(R) Arc(TM) A770 Graphics", "luid_0x00000000_0x00000003"},
+        {0x8086u, 16ULL * GiB, false, "Intel(R) Arc(TM) A770 Graphics", "luid_0x00000000_0x00000004"},
+    };
+    const auto multi = SelectMonitoredTelemetryGpuIndices(dualA770WithIgpuAndWarp);
+    Expect(multi.size() == 2 && multi[0] == 2 && multi[1] == 3,
+           "SelectMonitoredTelemetryGpuIndices must return both Intel discrete A770 GPUs");
+    const auto pinned = SelectMonitoredTelemetryGpuIndices(dualA770WithIgpuAndWarp, "0x00000004");
+    Expect(pinned.size() == 1 && pinned[0] == 3,
+           "Explicit LUID override must pin monitoring to a single GPU");
 }
 
 void TestProcessPriorityConfigAndPrecedence() {
@@ -1475,6 +1496,600 @@ void TestMultimodalPrefixReuseHelpers() {
     }
 }
 
+
+void TestDpDevicesConfigAndPrecedence() {
+    using namespace aila::server;
+    struct EnvResetGuard {
+        ~EnvResetGuard() {
+#ifdef _WIN32
+            _wputenv_s(L"AILA_DP_DEVICES", L"");
+            _wputenv_s(L"AILA_PP_DEVICES", L"");
+#else
+            unsetenv("AILA_DP_DEVICES");
+            unsetenv("AILA_PP_DEVICES");
+#endif
+        }
+    } envResetGuard;
+#ifdef _WIN32
+    _wputenv_s(L"AILA_DP_DEVICES", L"");
+    _wputenv_s(L"AILA_PP_DEVICES", L"");
+#else
+    unsetenv("AILA_DP_DEVICES");
+    unsetenv("AILA_PP_DEVICES");
+#endif
+
+    // 1. ParseDpDeviceSelectors normalization & validation
+    Expect(ParseDpDeviceSelectors("").empty(), "Empty dp-devices must produce empty vector");
+    {
+        const auto sels = ParseDpDeviceSelectors("0, 1");
+        Expect(sels.size() == 2 && sels[0] == "level_zero:0" && sels[1] == "level_zero:1",
+               "Numeric dp-devices must normalize to level_zero:<idx>");
+    }
+    {
+        const auto sels = ParseDpDeviceSelectors("level_zero:0,level_zero:1,opencl:2");
+        Expect(sels.size() == 3 && sels[0] == "level_zero:0" && sels[2] == "opencl:2",
+               "Explicit selectors must be preserved");
+    }
+    ExpectThrows([] { (void)ParseDpDeviceSelectors("0"); }, "Single device in --dp-devices must throw");
+    ExpectThrows([] { (void)ParseDpDeviceSelectors("0,"); }, "Trailing comma in --dp-devices must throw");
+    ExpectThrows([] { (void)ParseDpDeviceSelectors("0,99"); }, "Out-of-range GPU index in --dp-devices must throw");
+    ExpectThrows([] { (void)ParseDpDeviceSelectors("0,gpu1"); }, "Selector without colon in --dp-devices must throw");
+    Expect(!IsValidDpDevicesSpec("0"), "IsValidDpDevicesSpec must reject single entry");
+    Expect(IsValidDpDevicesSpec("0,1"), "IsValidDpDevicesSpec must accept 0,1");
+
+    // 2. Config JSON patch & roundtrip
+    {
+        PersistentServerConfig cfg;
+        cfg.restartRequired.model = "m";
+        ApplyConfigPatch(ParseStrictConfigJson(R"({"restart_required":{"dp_devices":"0,1"}})"),
+                         cfg, 4096, false);
+        Expect(cfg.restartRequired.dpDevices == "0,1", "Config patch dp_devices failed");
+        Expect(ToJson(cfg.restartRequired)["dp_devices"].asString() == "0,1", "ToJson dp_devices mismatch");
+        ExpectThrows([&] {
+            ApplyConfigPatch(ParseStrictConfigJson(R"({"restart_required":{"dp_devices":"0"}})"),
+                             cfg, 4096, false);
+        }, "Invalid dp_devices config patch must throw");
+    }
+
+    // 3. Precedence (CLI > Config > Env) and mutual-exclusion checks
+    const auto base = std::filesystem::temp_directory_path() / "aila_v4_dp_test";
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+    std::filesystem::create_directories(base, ec);
+    const auto fakeWorker = base / "AilaFakeWorker.exe";
+    { std::ofstream ofs(fakeWorker, std::ios::binary | std::ios::trunc); ofs << "stub"; }
+    const auto q4Dir = base / "Qwen4-35B-A3B-BNB-NF4";
+    std::filesystem::create_directories(q4Dir, ec);
+    {
+        std::ofstream ofs(q4Dir / "config.json", std::ios::binary | std::ios::trunc);
+        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true},"hidden_size":2048,"num_hidden_layers":48,"vocab_size":151936})";
+    }
+    const auto cfgPath = base / "aila-server.json";
+    {
+        PersistentServerConfig diskCfg;
+        diskCfg.restartRequired.model = q4Dir.u8string();
+        diskCfg.restartRequired.backend = "auto";
+        diskCfg.restartRequired.dpDevices = "0,1";
+        SaveConfigFileAtomic(cfgPath, diskCfg);
+    }
+    const auto emptyCfgPath = base / "aila-server-empty.json";
+
+    try {
+        // Env applies when CLI & Config omit dp_devices
+        {
+#ifdef _WIN32
+            _wputenv_s(L"AILA_DP_DEVICES", L"0,1");
+#else
+            setenv("AILA_DP_DEVICES", "0,1", 1);
+#endif
+            ServerOptions opts;
+            const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(), "--model", q4Dir.u8string(),
+                "--sessions", "3", "--config", emptyCfgPath.u8string()
+            }, opts);
+            ResolveServerStartupOptions(parsed, opts);
+            Expect(opts.WorkerCount() == 2 && opts.TotalMaxSessions() == 6 && opts.TotalSessionCapacity() == 6,
+                   "AILA_DP_DEVICES must scale WorkerCount and TotalMaxSessions");
+        }
+        // CLI overrides Config and Env
+        {
+            ServerOptions opts;
+            const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(), "--model", q4Dir.u8string(),
+                "--dp-devices", "0,1,2", "--sessions", "2", "--decode-batch-size", "2", "--config", cfgPath.u8string()
+            }, opts);
+            ResolveServerStartupOptions(parsed, opts);
+            Expect(opts.WorkerCount() == 3 && opts.TotalMaxSessions() == 6,
+                   "CLI --dp-devices must override config and env");
+        }
+        // Mutual exclusion with --pp-devices
+        ExpectThrows([&] {
+            ServerOptions opts;
+            const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(), "--model", q4Dir.u8string(),
+                "--dp-devices", "0,1", "--pp-devices", "0,1", "--config", emptyCfgPath.u8string()
+            }, opts);
+            ResolveServerStartupOptions(parsed, opts);
+        }, "--dp-devices with --pp-devices must throw");
+        // Mutual exclusion with --llm-device-selector
+        ExpectThrows([&] {
+            ServerOptions opts;
+            const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(), "--model", q4Dir.u8string(),
+                "--dp-devices", "0,1", "--llm-device-selector", "level_zero:0",
+                "--config", emptyCfgPath.u8string()
+            }, opts);
+            ResolveServerStartupOptions(parsed, opts);
+        }, "--dp-devices with --llm-device-selector must throw");
+    } catch (...) {
+        std::filesystem::remove_all(base, ec);
+        throw;
+    }
+    std::filesystem::remove_all(base, ec);
+}
+
+
+
+void TestPdDevicesConfigAndPrecedence() {
+    using namespace aila::server;
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / "aila_v4_pd_test";
+    std::error_code initEc;
+    fs::remove_all(dir, initEc);
+    const auto modelDir = dir / "Qwen4-35B-A3B-BNB-NF4";
+    fs::create_directories(modelDir, initEc);
+    {
+        std::ofstream ofs(modelDir / "config.json", std::ios::binary | std::ios::trunc);
+        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true},"hidden_size":2048,"num_hidden_layers":48,"vocab_size":151936})";
+    }
+    const auto fakeWorker = dir / "AilaFakeWorker.exe";
+    { std::ofstream ofs(fakeWorker, std::ios::binary | std::ios::trunc); ofs << "stub"; }
+
+    struct EnvGuard {
+        std::string key;
+        std::optional<std::string> prev;
+        explicit EnvGuard(std::string k) : key(std::move(k)) {
+            if (const char* v = std::getenv(key.c_str())) prev = v;
+        }
+        ~EnvGuard() {
+#ifdef _WIN32
+            if (prev) _putenv_s(key.c_str(), prev->c_str());
+            else _putenv_s(key.c_str(), "");
+#else
+            if (prev) setenv(key.c_str(), prev->c_str(), 1);
+            else unsetenv(key.c_str());
+#endif
+        }
+        void Set(const char* val) {
+#ifdef _WIN32
+            _putenv_s(key.c_str(), val ? val : "");
+#else
+            if (val && *val) setenv(key.c_str(), val, 1);
+            else unsetenv(key.c_str());
+#endif
+        }
+    };
+    EnvGuard envP("AILA_PD_PREFILL_DEVICES");
+    EnvGuard envD("AILA_PD_DECODE_DEVICES");
+    EnvGuard envThr("AILA_PD_MIN_PREFILL_TOKENS");
+    EnvGuard envDp("AILA_DP_DEVICES");
+    EnvGuard envPp("AILA_PP_DEVICES");
+    envP.Set(""); envD.Set(""); envThr.Set(""); envDp.Set(""); envPp.Set("");
+
+    const auto emptyCfg = dir / "empty.json";
+
+    {
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs({
+            "--worker", fakeWorker.u8string(), "--model", modelDir.u8string(), "--backend", "qwen4exp_nf4",
+            "--pd-prefill-devices", "0", "--pd-decode-devices", "1",
+            "--pd-min-prefill-tokens", "128", "--sessions", "4", "--decode-batch-size", "4",
+            "--config", emptyCfg.u8string()
+        }, opts);
+        ResolveServerStartupOptions(parsed, opts);
+        Expect(opts.IsPdMode(), "PD mode must be active");
+        Expect(opts.pdPrefillDeviceSelectors == std::vector<std::string>{"level_zero:0"},
+               "PD prefill selector must normalize to level_zero:0");
+        Expect(opts.pdDecodeDeviceSelectors == std::vector<std::string>{"level_zero:1"},
+               "PD decode selector must normalize to level_zero:1");
+        Expect(opts.pdMinPrefillTokens == 128, "PD min prefill tokens must match CLI");
+        Expect(opts.WorkerCount() == 2, "1P1D worker count must be 2");
+        Expect(opts.TotalMaxSessions() == 4, "1P1D total max sessions must equal decode worker sessions");
+    }
+
+    const auto cfgPath = dir / "pd.json";
+    {
+        std::ofstream out(cfgPath);
+        out << R"({"restart_required":{"pd_prefill_devices":"level_zero:0","pd_decode_devices":"level_zero:1,level_zero:2","pd_min_prefill_tokens":512}})";
+    }
+    envP.Set("0");
+    envD.Set("3");
+    envThr.Set("64");
+    {
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs({
+            "--worker", fakeWorker.u8string(), "--model", modelDir.u8string(), "--backend", "qwen4exp_nf4",
+            "--sessions", "2", "--decode-batch-size", "2", "--config", cfgPath.u8string()
+        }, opts);
+        ResolveServerStartupOptions(parsed, opts);
+        Expect(opts.pdDecodeDeviceSelectors.size() == 2 && opts.pdMinPrefillTokens == 512,
+               "Config PD settings must override env");
+        Expect(opts.TotalMaxSessions() == 4, "1P2D with sessions=2 must have TotalMaxSessions=4");
+    }
+    {
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs({
+            "--worker", fakeWorker.u8string(), "--model", modelDir.u8string(), "--backend", "qwen4exp_nf4",
+            "--pd-prefill-devices", "0", "--pd-decode-devices", "1", "--pd-min-prefill-tokens", "32",
+            "--sessions", "2", "--decode-batch-size", "2", "--config", cfgPath.u8string()
+        }, opts);
+        ResolveServerStartupOptions(parsed, opts);
+        Expect(opts.pdDecodeDeviceSelectors.size() == 1 && opts.pdMinPrefillTokens == 32,
+               "CLI PD settings must override config and env");
+    }
+
+    envP.Set(""); envD.Set(""); envThr.Set("");
+    ExpectThrows([&] {
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs({
+            "--worker", fakeWorker.u8string(), "--model", modelDir.u8string(), "--backend", "qwen4exp_nf4",
+            "--pd-prefill-devices", "0", "--config", emptyCfg.u8string()
+        }, opts);
+        ResolveServerStartupOptions(parsed, opts);
+    }, "Unpaired --pd-prefill-devices must throw");
+
+    ExpectThrows([&] {
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs({
+            "--worker", fakeWorker.u8string(), "--model", modelDir.u8string(), "--backend", "qwen4exp_nf4",
+            "--pd-prefill-devices", "0", "--pd-decode-devices", "1",
+            "--dp-devices", "0,1", "--config", emptyCfg.u8string()
+        }, opts);
+        ResolveServerStartupOptions(parsed, opts);
+    }, "PD with --dp-devices must throw");
+
+    ExpectThrows([&] {
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs({
+            "--worker", fakeWorker.u8string(), "--model", modelDir.u8string(), "--backend", "qwen4exp_nf4",
+            "--pd-prefill-devices", "0", "--pd-decode-devices", "1",
+            "--pp-devices", "0,1", "--config", emptyCfg.u8string()
+        }, opts);
+        ResolveServerStartupOptions(parsed, opts);
+    }, "PD with --pp-devices must throw");
+
+    ExpectThrows([&] {
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs({
+            "--worker", fakeWorker.u8string(), "--model", modelDir.u8string(), "--backend", "qwen4exp_nf4",
+            "--pd-prefill-devices", "0", "--pd-decode-devices", "1",
+            "--llm-device-selector", "level_zero:0", "--config", emptyCfg.u8string()
+        }, opts);
+        ResolveServerStartupOptions(parsed, opts);
+    }, "PD with --llm-device-selector must throw");
+
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
+
+void TestScopedPdPrefillEnv() {
+    auto getEnv = [](const char* k) -> std::optional<std::string> {
+        return aila::server::ReadProcessEnvUtf8(k);
+    };
+    auto setEnv = [](const char* k, const char* v) {
+        if (v) aila::server::SetProcessEnvUtf8(k, v);
+        else aila::server::UnsetProcessEnvUtf8(k);
+    };
+
+    const char* keys[] = {
+        "AILA_PD_DRAFT_SYNC",
+        "AILA_DFLASH2_MODEL",
+        "AILA_DFLASH2_QUANT",
+        "AILA_DFLASH2_GPU_CODEBOOKS",
+        "AILA_Q4E_SERVER_MTP",
+        "AILA_Q4E_MTP_DRAFT",
+    };
+    std::vector<std::pair<const char*, std::optional<std::string>>> backup;
+    for (const char* k : keys) backup.emplace_back(k, getEnv(k));
+    struct RestoreGuard {
+        decltype(backup)& b;
+        decltype(setEnv)& s;
+        ~RestoreGuard() {
+            for (const auto& [k, v] : b) s(k, v ? v->c_str() : nullptr);
+        }
+    } guard{backup, setEnv};
+
+    // Default (AILA_PD_DRAFT_SYNC unset => true): keep draft model/MTP, force host codebooks.
+    setEnv("AILA_PD_DRAFT_SYNC", nullptr);
+    setEnv("AILA_DFLASH2_MODEL", "D:/models/dflash2");
+    setEnv("AILA_DFLASH2_QUANT", "q2");
+    setEnv("AILA_DFLASH2_GPU_CODEBOOKS", "1");
+    setEnv("AILA_Q4E_SERVER_MTP", "1");
+    setEnv("AILA_Q4E_MTP_DRAFT", "1");
+    {
+        aila::server::detail::ScopedPdPrefillEnv scoped;
+        Expect(getEnv("AILA_DFLASH2_MODEL") == std::optional<std::string>("D:/models/dflash2"),
+               "sync=default must preserve AILA_DFLASH2_MODEL");
+        Expect(getEnv("AILA_DFLASH2_QUANT") == std::optional<std::string>("q2"),
+               "sync=default must preserve AILA_DFLASH2_QUANT");
+        Expect(getEnv("AILA_Q4E_SERVER_MTP") == std::optional<std::string>("1"),
+               "sync=default must preserve AILA_Q4E_SERVER_MTP");
+        Expect(getEnv("AILA_Q4E_MTP_DRAFT") == std::optional<std::string>("1"),
+               "sync=default must preserve AILA_Q4E_MTP_DRAFT");
+        Expect(getEnv("AILA_DFLASH2_GPU_CODEBOOKS") == std::optional<std::string>("0"),
+               "sync=default must force AILA_DFLASH2_GPU_CODEBOOKS=0");
+    }
+    Expect(getEnv("AILA_DFLASH2_GPU_CODEBOOKS") == std::optional<std::string>("1"),
+           "sync=default destructor must restore AILA_DFLASH2_GPU_CODEBOOKS");
+
+    // Disabled (AILA_PD_DRAFT_SYNC=0): scrub all draft settings, restore on exit.
+    setEnv("AILA_PD_DRAFT_SYNC", "0");
+    {
+        aila::server::detail::ScopedPdPrefillEnv scoped;
+        Expect(!getEnv("AILA_DFLASH2_MODEL").has_value(), "sync=0 must unset AILA_DFLASH2_MODEL");
+        Expect(!getEnv("AILA_DFLASH2_QUANT").has_value(), "sync=0 must unset AILA_DFLASH2_QUANT");
+        Expect(!getEnv("AILA_DFLASH2_GPU_CODEBOOKS").has_value(), "sync=0 must unset AILA_DFLASH2_GPU_CODEBOOKS");
+        Expect(getEnv("AILA_Q4E_SERVER_MTP") == std::optional<std::string>("0"),
+               "sync=0 must set AILA_Q4E_SERVER_MTP=0");
+        Expect(getEnv("AILA_Q4E_MTP_DRAFT") == std::optional<std::string>("0"),
+               "sync=0 must set AILA_Q4E_MTP_DRAFT=0");
+    }
+    Expect(getEnv("AILA_DFLASH2_MODEL") == std::optional<std::string>("D:/models/dflash2"),
+           "sync=0 destructor must restore AILA_DFLASH2_MODEL");
+    Expect(getEnv("AILA_DFLASH2_QUANT") == std::optional<std::string>("q2"),
+           "sync=0 destructor must restore AILA_DFLASH2_QUANT");
+    Expect(getEnv("AILA_DFLASH2_GPU_CODEBOOKS") == std::optional<std::string>("1"),
+           "sync=0 destructor must restore AILA_DFLASH2_GPU_CODEBOOKS");
+    Expect(getEnv("AILA_Q4E_SERVER_MTP") == std::optional<std::string>("1"),
+           "sync=0 destructor must restore AILA_Q4E_SERVER_MTP");
+    Expect(getEnv("AILA_Q4E_MTP_DRAFT") == std::optional<std::string>("1"),
+           "sync=0 destructor must restore AILA_Q4E_MTP_DRAFT");
+}
+
+void TestMultiGpuCacheRetentionHelpers() {
+    using aila::server::detail::IsStrongPrefixCacheMatch;
+    using aila::server::detail::ShouldOffloadToPdPrefill;
+
+    // Cold long prompt offloads to P-worker.
+    Expect(ShouldOffloadToPdPrefill(4096, 0, 0, 256),
+           "cold long prompt must offload to P-worker");
+    // Short prompt bypasses P-worker.
+    Expect(!ShouldOffloadToPdPrefill(200, 0, 0, 256),
+           "short prompt below threshold must bypass P-worker");
+    // Warm D-worker cache (8K) + 512-token followup, P-worker cold -> stay on D-worker.
+    Expect(!ShouldOffloadToPdPrefill(8704, 8192, 0, 256),
+           "followup hitting warm D-worker cache must stay on D-worker when P-worker is cold");
+    // Warm D-worker cache (8K) + 512-token followup, P-worker also warm (>=8K) -> offload to P-worker.
+    Expect(ShouldOffloadToPdPrefill(8704, 8192, 8192, 256),
+           "followup may offload to P-worker when P-worker matches D-worker warm cache");
+    // Small D-worker cache (1K) + huge new suffix (4K) -> offload to P-worker.
+    Expect(ShouldOffloadToPdPrefill(5120, 1024, 0, 256),
+           "large uncached suffix exceeding D-worker cache should offload to P-worker");
+    // Exact full cache hit -> never offload.
+    Expect(!ShouldOffloadToPdPrefill(2048, 2048, 2048, 256),
+           "full prefix cache hit must not offload");
+
+    // Prefix cache strong-match helper.
+    Expect(IsStrongPrefixCacheMatch(90, 100), "short prefix at 90% must match");
+    Expect(!IsStrongPrefixCacheMatch(89, 100), "short prefix below 90% must not match");
+    Expect(IsStrongPrefixCacheMatch(512, 1024), "long prefix >=512 and >=50% must match");
+    Expect(IsStrongPrefixCacheMatch(4096, 6000), "long prefix after thinking strip must match");
+    Expect(!IsStrongPrefixCacheMatch(400, 1000), "long prefix <512 and <90% must not match");
+    Expect(!IsStrongPrefixCacheMatch(512, 1200), "long prefix <50% must not match");
+    Expect(!IsStrongPrefixCacheMatch(0, 100), "zero lcp must not match");
+    Expect(!IsStrongPrefixCacheMatch(100, 0), "zero cached len must not match");
+}
+
+void TestMultiGpuTopologyGuard() {
+    using namespace aila::multigpu;
+
+    auto mk = [](int idx, uint32_t vid, uint32_t did, double vram_gib, bool igpu, int drv, const char* name) {
+        GpuDeviceProfile p{};
+        p.l0_index = idx;
+        p.vendor_id = vid;
+        p.device_id = did;
+        p.vram_bytes = static_cast<uint64_t>(vram_gib * static_cast<double>(kGiB));
+        p.integrated = igpu;
+        p.driver_index = drv;
+        p.name = name;
+        p.arch = ClassifyGpuArch(vid, did, igpu);
+        return p;
+    };
+
+    // 1. Homogeneous dual A770 (issue #39 baseline).
+    {
+        const std::vector<GpuDeviceProfile> dual = {
+            mk(0, 0x8086, 0x56a0, 15.56, false, 0, "Intel Arc A770"),
+            mk(1, 0x8086, 0x56a0, 15.56, false, 0, "Intel Arc A770"),
+        };
+        const auto res = ValidatePpTopology({0, 1}, dual);
+        Expect(res.ok, "Dual A770 PP must pass");
+        Expect(res.warnings.empty(), "Homogeneous dual A770 same-driver PP should have no warnings");
+        const auto even = ComputeVramWeightedPpSplit(40, {dual[0].vram_bytes, dual[1].vram_bytes}, false);
+        Expect(even == std::vector<int>({20, 20}), "Dual A770 even split must be [20, 20]");
+        const auto spec = ComputeVramWeightedPpSplit(40, {dual[0].vram_bytes, dual[1].vram_bytes}, true);
+        Expect(spec == std::vector<int>({24, 16}), "Dual A770 speculative tail split must be [24, 16]");
+    }
+
+    // 2. Triple A770 (experimental warning + 4-layer block split [16, 12, 12]).
+    {
+        const std::vector<GpuDeviceProfile> triple = {
+            mk(0, 0x8086, 0x56a0, 15.11, false, 0, "Intel Arc A770"),
+            mk(1, 0x8086, 0x56a0, 15.11, false, 0, "Intel Arc A770"),
+            mk(2, 0x8086, 0x56a0, 15.11, false, 0, "Intel Arc A770"),
+        };
+        const auto res = ValidatePpTopology({0, 1, 2}, triple);
+        Expect(res.ok, "Triple A770 PP must pass");
+        Expect(!res.warnings.empty(), "Triple A770 PP must emit experimental warning");
+        const auto sp = ComputeVramWeightedPpSplit(
+            40, {triple[0].vram_bytes, triple[1].vram_bytes, triple[2].vram_bytes}, false);
+        Expect(sp == std::vector<int>({16, 12, 12}), "Triple A770 40-layer split must be [16, 12, 12]");
+    }
+
+    // 3. Heterogeneous DG2: A770 (15.56 GiB) + A750 (7.75 GiB) (john-borton in issue #39).
+    {
+        const std::vector<GpuDeviceProfile> het = {
+            mk(0, 0x8086, 0x56a0, 15.56, false, 0, "Intel Arc A770"),
+            mk(1, 0x8086, 0x56a1, 7.75, false, 0, "Intel Arc A750"),
+        };
+        const auto res = ValidatePpTopology({0, 1}, het);
+        Expect(res.ok, "A770 + A750 PP must pass");
+        bool sawHetWarn = false;
+        for (const auto& w : res.warnings) {
+            if (w.find("Heterogeneous VRAM") != std::string::npos) sawHetWarn = true;
+        }
+        Expect(sawHetWarn, "A770 + A750 must emit heterogeneous VRAM warning");
+        const auto fwd = ComputeVramWeightedPpSplit(40, {het[0].vram_bytes, het[1].vram_bytes}, false);
+        Expect(fwd == std::vector<int>({28, 12}), "A770+A750 weighted split must be [28, 12]");
+        const auto rev = ComputeVramWeightedPpSplit(40, {het[1].vram_bytes, het[0].vram_bytes}, false);
+        Expect(rev == std::vector<int>({16, 24}), "A750+A770 weighted split must be [16, 24]");
+    }
+
+    // 4. Small DG2: A770 + A380 (6 GiB) rejected by default, allowed with override.
+    {
+        const std::vector<GpuDeviceProfile> smallDg2 = {
+            mk(0, 0x8086, 0x56a0, 15.56, false, 0, "Intel Arc A770"),
+            mk(1, 0x8086, 0x56a5, 6.00, false, 0, "Intel Arc A380"),
+        };
+        Expect(!ValidatePpTopology({0, 1}, smallDg2, false, false, false).ok,
+               "A770 + A380 (6 GiB) must be rejected by default");
+        Expect(ValidatePpTopology({0, 1}, smallDg2, true, false, false).ok,
+               "A770 + A380 must be allowed with allow_unsupported_gpu=true");
+    }
+
+    // 5. Mixed DG2 + Xe2 (B580 0xe20b + A770 0x56a0, duncanmcqueen in issue #39).
+    {
+        const std::vector<GpuDeviceProfile> mixed = {
+            mk(0, 0x8086, 0xe20b, 11.33, false, 0, "Intel Arc B580"),
+            mk(1, 0x8086, 0x56a0, 15.11, false, 1, "Intel Arc A770"),
+        };
+        const auto singleB580 = ValidateSingleDevice(mixed[0], mixed);
+        Expect(!singleB580.ok, "Selecting B580 must be rejected by default");
+        Expect(singleB580.error.find("level_zero:1") != std::string::npos,
+               "B580 rejection must recommend A770 at level_zero:1");
+        Expect(!ValidatePpTopology({0, 1}, mixed, false, false, false).ok,
+               "Cross-architecture B580+A770 PP must be rejected");
+        Expect(!ValidatePpTopology({0, 1}, mixed, true, false, false).ok,
+               "Cross-architecture B580+A770 PP must remain rejected even with allow_unsupported_gpu=true");
+    }
+
+    // 6. A770M + Iris Xe iGPU reporting 57 GiB (yeweimei in issue #39).
+    {
+        const std::vector<GpuDeviceProfile> igpuHost = {
+            mk(0, 0x8086, 0x5690, 15.11, false, 0, "Intel Arc A770M"),
+            mk(1, 0x8086, 0x46a6, 57.01, true, 1, "Intel Iris Xe Graphics"),
+        };
+        const auto igpuRes = ValidateSingleDevice(igpuHost[1], igpuHost);
+        Expect(!igpuRes.ok, "Selecting Iris Xe iGPU must be rejected even with 57 GiB reported");
+        Expect(igpuRes.error.find("SKIP (iGPU)") != std::string::npos,
+               "iGPU rejection must include device table marking SKIP (iGPU)");
+        Expect(ValidateSingleDevice(igpuHost[0], igpuHost).ok,
+               "A770M (0x5690) must be accepted");
+    }
+
+    // 7. Asymmetric PCIe bandwidth advice for PP / PD / DP.
+    {
+        const std::vector<PcieBandwidthSample> samples = {
+            {0, "Intel Arc A770", 23.0, 22.0},
+            {1, "Intel Arc A770", 1.83, 1.90},
+        };
+        const auto wPp = EvaluatePcieAsymmetry(samples, "pp");
+        const auto wPd = EvaluatePcieAsymmetry(samples, "pd");
+        const auto wDp = EvaluatePcieAsymmetry(samples, "dp");
+        Expect(!wPp.empty() && wPp[0].find("PP") != std::string::npos, "Asymmetric PP warning missing");
+        Expect(!wPd.empty() && wPd[0].find("D-worker") != std::string::npos, "Asymmetric PD warning missing");
+        Expect(!wDp.empty() && wDp[0].find("DP") != std::string::npos, "Asymmetric DP advice missing");
+        const auto wSym = EvaluatePcieAsymmetry({{0, "A770", 12.0, 12.0}, {1, "A770", 11.5, 11.5}}, "pp");
+        Expect(wSym.empty(), "Symmetric fast PCIe should produce no warnings");
+    }
+
+    // 8. Host RAM warnings for 2 and 3+ workers.
+    {
+        Expect(!EvaluateHostRamForMultiGpu(24ull * kGiB, 2, true, "pd").empty(),
+               "2 workers with 24 GiB RAM must warn");
+        Expect(EvaluateHostRamForMultiGpu(64ull * kGiB, 2, true, "pd").empty(),
+               "2 workers with 64 GiB RAM must not warn");
+        Expect(!EvaluateHostRamForMultiGpu(40ull * kGiB, 3, true, "dp").empty(),
+               "3 workers with 40 GiB RAM must warn");
+        Expect(EvaluateHostRamForMultiGpu(64ull * kGiB, 3, true, "dp").empty(),
+               "3 workers with 64 GiB RAM must not warn");
+    }
+
+    // 9. Server CLI duplicate / P-D overlap rejection and env override.
+    {
+        using aila::server::ParseServerCliArgs;
+        using aila::server::ReadProcessEnvUtf8;
+        using aila::server::ResolveServerStartupOptions;
+        using aila::server::ServerOptions;
+        const auto tempDir = std::filesystem::temp_directory_path() / "aila_topo_guard_tests";
+        std::filesystem::create_directories(tempDir);
+        const auto emptyCfg = tempDir / "empty.json";
+        const auto fakeWorker = tempDir / "fake_worker.exe";
+        { std::ofstream f(emptyCfg); f << "{}"; }
+        { std::ofstream f(fakeWorker); f << "stub"; }
+        const auto prevDup = ReadProcessEnvUtf8("AILA_ALLOW_DUPLICATE_DEVICES");
+        const auto prevDp = ReadProcessEnvUtf8("AILA_DP_DEVICES");
+        const auto prevPdP = ReadProcessEnvUtf8("AILA_PD_PREFILL_DEVICES");
+        const auto prevPdD = ReadProcessEnvUtf8("AILA_PD_DECODE_DEVICES");
+        const auto prevPp = ReadProcessEnvUtf8("AILA_PP_DEVICES");
+        _putenv_s("AILA_ALLOW_DUPLICATE_DEVICES", "");
+        _putenv_s("AILA_DP_DEVICES", "");
+        _putenv_s("AILA_PD_PREFILL_DEVICES", "");
+        _putenv_s("AILA_PD_DECODE_DEVICES", "");
+        _putenv_s("AILA_PP_DEVICES", "");
+
+        ExpectThrows([&] {
+            ServerOptions opts;
+            const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(), "--model", tempDir.u8string(),
+                "--backend", "qwen4exp_nf4", "--dp-devices", "0,0",
+                "--config", emptyCfg.u8string()
+            }, opts);
+            ResolveServerStartupOptions(parsed, opts);
+        }, "Duplicate --dp-devices 0,0 must throw by default");
+
+        ExpectThrows([&] {
+            ServerOptions opts;
+            const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(), "--model", tempDir.u8string(),
+                "--backend", "qwen4exp_nf4",
+                "--pd-prefill-devices", "0", "--pd-decode-devices", "0",
+                "--config", emptyCfg.u8string()
+            }, opts);
+            ResolveServerStartupOptions(parsed, opts);
+        }, "Overlapping --pd-prefill-devices 0 / --pd-decode-devices 0 must throw by default");
+
+        _putenv_s("AILA_ALLOW_DUPLICATE_DEVICES", "1");
+        {
+            ServerOptions opts1;
+            const auto parsed1 = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(), "--model", tempDir.u8string(),
+                "--backend", "qwen4exp_nf4", "--dp-devices", "0,0",
+                "--config", emptyCfg.u8string()
+            }, opts1);
+            ResolveServerStartupOptions(parsed1, opts1);
+
+            ServerOptions opts2;
+            const auto parsed2 = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(), "--model", tempDir.u8string(),
+                "--backend", "qwen4exp_nf4",
+                "--pd-prefill-devices", "0", "--pd-decode-devices", "0",
+                "--config", emptyCfg.u8string()
+            }, opts2);
+            ResolveServerStartupOptions(parsed2, opts2);
+        }
+        auto restore = [](const char* k, const std::optional<std::string>& v) {
+            _putenv_s(k, v.has_value() ? v->c_str() : "");
+        };
+        restore("AILA_ALLOW_DUPLICATE_DEVICES", prevDup);
+        restore("AILA_DP_DEVICES", prevDp);
+        restore("AILA_PD_PREFILL_DEVICES", prevPdP);
+        restore("AILA_PD_DECODE_DEVICES", prevPdD);
+        restore("AILA_PP_DEVICES", prevPp);
+        std::filesystem::remove_all(tempDir);
+    }
+}
 } // namespace
 
 int main() {
@@ -1491,6 +2106,11 @@ int main() {
         TestTelemetryGpuSelection();
         TestProcessPriorityConfigAndPrecedence();
         TestMultimodalPrefixReuseHelpers();
+        TestDpDevicesConfigAndPrecedence();
+        TestPdDevicesConfigAndPrecedence();
+        TestScopedPdPrefillEnv();
+        TestMultiGpuCacheRetentionHelpers();
+        TestMultiGpuTopologyGuard();
         std::cout << "AilaServerV4Tests passed" << std::endl;
         return 0;
     } catch (const std::exception& e) {
