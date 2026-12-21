@@ -69,7 +69,7 @@ jobs:
           curl.exe -fL --retry 3 -o $zipPath "$env:LEVEL_ZERO_URL"
           New-Item -ItemType Directory -Force -Path "$env:LEVEL_ZERO_ROOT" | Out-Null
           Expand-Archive -LiteralPath $zipPath -DestinationPath "$env:LEVEL_ZERO_ROOT" -Force
-          Remove-Item -LiteralPath $zipPath -Force
+          Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
           $sub = Get-ChildItem -LiteralPath "$env:LEVEL_ZERO_ROOT"
           if ($sub.Count -eq 1 -and $sub[0].PSIsContainer -and -not (Test-Path (Join-Path $env:LEVEL_ZERO_ROOT 'include'))) {
             Get-ChildItem -LiteralPath $sub[0].FullName | Move-Item -Destination "$env:LEVEL_ZERO_ROOT" -Force
@@ -96,7 +96,19 @@ jobs:
           Write-Host 'Extracting installer to D:\oneapi-ext...'
           $p = Start-Process -FilePath $installer -ArgumentList @('-s', '-x', '-f', $extractDir) -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Extractor failed with exit code $($p.ExitCode)" }
-          Remove-Item -LiteralPath $installer -Force
+          $removed = $false
+          for ($attempt = 1; $attempt -le 90; $attempt++) {
+            try {
+              Remove-Item -LiteralPath $installer -Force -ErrorAction Stop
+              $removed = $true
+              break
+            } catch {
+              Start-Sleep -Seconds 2
+            }
+          }
+          if (-not $removed) {
+            Write-Host "Warning: $installer is still locked after 180s; deferring cleanup."
+          }
 
           $bootstrapper = Join-Path $extractDir 'bootstrapper.exe'
           if (-not (Test-Path $bootstrapper)) {
@@ -162,6 +174,7 @@ jobs:
           }
 
           Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
 
           $oneApiRoot = 'C:\Program Files (x86)\Intel\oneAPI'
           $requiredPaths = @(
