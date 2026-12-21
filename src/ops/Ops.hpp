@@ -356,6 +356,19 @@ namespace ops {
                           const Tensor* k_scale = nullptr,
                           const Tensor* v_scale = nullptr);
 
+    // Multi-row causal HeadDim=256 verification attention using zero-spill
+    // ESIMD GQA-fused split-K with optional fused Sigmoid gate. Returns false
+    // if the geometry/dtype is unsupported so callers can fall back.
+    bool try_attention_verify_causal_d256(Context& ctx,
+                                          Tensor& q, Tensor& k_cache, Tensor& v_cache,
+                                          Tensor& output,
+                                          int seq_len, int start_pos,
+                                          int num_heads, int num_kv_heads, int head_dim,
+                                          Tensor* exact_partials_buf = nullptr,
+                                          const Tensor* gate_buf = nullptr,
+                                          const Tensor* k_scale = nullptr,
+                                          const Tensor* v_scale = nullptr);
+
     // Graph-safe Qwen4Exp block-native sparse-QSA decode.
     //
     // control[graph_control::start_pos] is the absolute current position and

@@ -2593,7 +2593,9 @@ void attention_decode(Context &ctx, Tensor &q, Tensor &k_cache, Tensor &v_cache,
       (kv_fmt == kKvFmtBf16 || kv_fmt == kKvFmtInt8) &&
       num_kv_heads > 0 && (num_heads % num_kv_heads) == 0) {
     const int heads_per_kv = num_heads / num_kv_heads;
+    static const bool enable_hpk6 = aila::env::read_flag("AILA_Q35_SDPA_GQA6", true);
     const bool aurex_hpk_ok = (heads_per_kv == 1 || heads_per_kv == 2 || heads_per_kv == 4 ||
+                               (enable_hpk6 && heads_per_kv == 6) ||
                                heads_per_kv == 8 || heads_per_kv == 12 || heads_per_kv == 16);
     const float *k_scale_ptr = kv_scale_ptr(k_scale);
     const float *v_scale_ptr = kv_scale_ptr(v_scale);
@@ -2690,6 +2692,70 @@ void attention_decode(Context &ctx, Tensor &q, Tensor &k_cache, Tensor &v_cache,
                             tail_start, sink_len, effective_len,
                             decode_wg, gate_buf, active_indices,
                             active_blocks, num_active_blocks, k_scale, v_scale);
+}
+
+bool try_attention_verify_causal_d256(Context &ctx,
+                                      Tensor &q, Tensor &k_cache, Tensor &v_cache,
+                                      Tensor &output,
+                                      int seq_len, int start_pos,
+                                      int num_heads, int num_kv_heads, int head_dim,
+                                      Tensor *exact_partials_buf,
+                                      const Tensor *gate_buf,
+                                      const Tensor *k_scale,
+                                      const Tensor *v_scale) {
+#if defined(AUREX_HAS_SDPA_QSA_D256_HPK6) && defined(AUREX_HAS_SDPA_QSA_D256_DENSE_CAUSAL)
+  static const bool strict_per_row = aila::env::read_flag("AILA_Q35_STRICT_VERIFY_ATTN", false);
+  static const bool enable_hpk6 = aila::env::read_flag("AILA_Q35_SDPA_GQA6", true);
+  if (strict_per_row) return false;
+  if (head_dim != 256 || seq_len <= 1 || start_pos < 0 ||
+      num_heads <= 0 || num_kv_heads <= 0 || (num_heads % num_kv_heads) != 0) {
+    return false;
+  }
+  const auto &attn_cfg = get_decode_attn_config();
+  if (attn_cfg.decode_window > 0 && (start_pos + seq_len) > attn_cfg.decode_window_start) {
+    return false;
+  }
+  const int kv_fmt = kv_cache_format_of(k_cache);
+  if (kv_fmt != kKvFmtBf16 && kv_fmt != kKvFmtInt8) return false;
+  const int heads_per_kv = num_heads / num_kv_heads;
+  const bool hpk_ok = (heads_per_kv == 1 || heads_per_kv == 2 || heads_per_kv == 4 ||
+                       (enable_hpk6 && heads_per_kv == 6) ||
+                       heads_per_kv == 8 || heads_per_kv == 12 || heads_per_kv == 16);
+  if (!hpk_ok) return false;
+  const float *k_scale_ptr = kv_scale_ptr(k_scale);
+  const float *v_scale_ptr = kv_scale_ptr(v_scale);
+  if (kv_fmt == kKvFmtInt8 && (!k_scale_ptr || !v_scale_ptr)) return false;
+
+  const int kv_stride = static_cast<int>(k_cache.shape(1));
+  const int max_eff = start_pos + seq_len;
+  if (max_eff > kv_stride) return false;
+  const int total_blks = std::max(1, (max_eff + 3) >> 2);
+  int split = 64;
+  if (total_blks <= 32) split = std::max(1, total_blks);
+  else if (num_kv_heads <= 4 && total_blks >= 64) split = 64;
+  else split = 32;
+  const size_t aurex_partials =
+      static_cast<size_t>(seq_len) * static_cast<size_t>(num_heads) * split * kDecodeExact256PartialStride;
+  float *p_ptr = (exact_partials_buf && exact_partials_buf->valid() &&
+                  exact_partials_buf->dtype() == aila::DType::f32 &&
+                  exact_partials_buf->numel() >= static_cast<int64_t>(aurex_partials))
+      ? exact_partials_buf->data_as<float>()
+      : nullptr;
+  const bf16 *gate_ptr =
+      (gate_buf && gate_buf->valid()) ? gate_buf->data_as<bf16>() : nullptr;
+  aurex::sdpa_decode_qsa_d256_bf16(
+      ctx.aurex(), q.data_as<bf16>(), k_cache.data(), v_cache.data(),
+      (kv_fmt == kKvFmtInt8) ? aurex::DType::I8 : aurex::DType::BF16,
+      k_scale_ptr, v_scale_ptr, gate_ptr, output.data_as<bf16>(), p_ptr,
+      seq_len, num_heads, num_kv_heads, kv_stride, max_eff,
+      0, nullptr, 0, nullptr, start_pos, 0.0f);
+  return true;
+#else
+  (void)ctx; (void)q; (void)k_cache; (void)v_cache; (void)output;
+  (void)seq_len; (void)start_pos; (void)num_heads; (void)num_kv_heads;
+  (void)head_dim; (void)exact_partials_buf; (void)gate_buf; (void)k_scale; (void)v_scale;
+  return false;
+#endif
 }
 
 

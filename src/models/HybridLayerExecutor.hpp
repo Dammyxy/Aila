@@ -325,21 +325,39 @@ struct HybridLayerExecutor {
                 }
             });
 
+            bool attn_gate_fused = false;
             time_stage(ProfileStage::Attention, [&] {
                 if (decode) {
+                    const Tensor* gate_ptr = model.cfg_.attn_output_gate ? &buf.z : nullptr;
                     ops::attention_decode(ctx, *q_for_attn, cache.k, cache.v, buf.attn_out, buf.decode_scores,
                                           model.full_q_heads_, model.full_kv_heads_, model.full_head_dim_, cached_len,
-                                          &buf.decode_attn_partials);
+                                          &buf.decode_attn_partials, gate_ptr);
+                    attn_gate_fused = (gate_ptr != nullptr);
                 } else if (verify) {
-                    // Decode switches reduction trees for long contexts. Each
-                    // causal row must see its own length, including at the boundary.
-                    for (int r = 0; r < seq_len; ++r) {
-                        const int width = model.full_q_dim_;
-                        auto q = Tensor::view(ctx, buf.q.template data_as<bf16>() + r*width, {1, width});
-                        auto out = Tensor::view(ctx, buf.attn_out.template data_as<bf16>() + r*width, {1, width});
-                        ops::attention_decode(ctx, q, cache.k, cache.v, out, buf.decode_scores,
-                            model.full_q_heads_, model.full_kv_heads_, model.full_head_dim_, start_pos + r + 1,
-                            &buf.decode_attn_partials);
+                    const Tensor* gate_ptr = model.cfg_.attn_output_gate ? &buf.z : nullptr;
+                    if (ops::try_attention_verify_causal_d256(
+                            ctx, buf.q, cache.k, cache.v, buf.attn_out,
+                            seq_len, start_pos,
+                            model.full_q_heads_, model.full_kv_heads_, model.full_head_dim_,
+                            &buf.decode_attn_partials, gate_ptr)) {
+                        attn_gate_fused = (gate_ptr != nullptr);
+                    } else {
+                        // Strict / fallback path: run each causal row with its own length.
+                        for (int r = 0; r < seq_len; ++r) {
+                            const int width = model.full_q_dim_;
+                            auto q = Tensor::view(ctx, buf.q.template data_as<bf16>() + r*width, {1, width});
+                            auto out = Tensor::view(ctx, buf.attn_out.template data_as<bf16>() + r*width, {1, width});
+                            Tensor z_row;
+                            const Tensor* z_ptr = nullptr;
+                            if (gate_ptr) {
+                                z_row = Tensor::view(ctx, buf.z.template data_as<bf16>() + r*width, {1, width});
+                                z_ptr = &z_row;
+                            }
+                            ops::attention_decode(ctx, q, cache.k, cache.v, out, buf.decode_scores,
+                                model.full_q_heads_, model.full_kv_heads_, model.full_head_dim_, start_pos + r + 1,
+                                &buf.decode_attn_partials, z_ptr);
+                        }
+                        attn_gate_fused = (gate_ptr != nullptr);
                     }
                 } else if (start_pos == 0) {
                     ops::attention_prefill(ctx, buf.q, buf.k, buf.v, buf.attn_out, buf.scores,
@@ -356,7 +374,7 @@ struct HybridLayerExecutor {
                 log_row_stats(tag, buf.attn_out, dbg_row, model.full_q_dim_);
             }
 
-            if (model.cfg_.attn_output_gate) {
+            if (model.cfg_.attn_output_gate && !attn_gate_fused) {
                 time_stage(ProfileStage::AttnGate, [&] {
                     ops::sigmoid_mul(ctx, buf.attn_out, buf.z, buf.attn_out, seq_len * model.full_q_dim_);
                 });

@@ -80,8 +80,8 @@ class Q35Mtp {
         ::ops::copy_to_cache(ctx, values, cache.v, n, pos, kv_heads, dim, state.kv_capacity);
         if (!predict) return;
         Tensor scores;
-        ::ops::attention_prefill_cached(ctx, query, cache.k, cache.v, attn, scores,
-                                        1, pos, heads, kv_heads, dim, state.kv_capacity, &z);
+        ::ops::attention_decode(ctx, query, cache.k, cache.v, attn, scores,
+                                heads, kv_heads, dim, pos + 1, nullptr, &z);
         o.forward(ctx, attn, residual, 1);
         ::ops::fused_add_rms_norm(ctx, x, residual, *post_norm, eps, normed, 1, h);
         gate.forward(ctx, normed, gate_out, 1);

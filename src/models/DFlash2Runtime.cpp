@@ -1152,7 +1152,7 @@ DFlash2StepResult DFlash2Runtime::StepQwen35(
     auto& policy = state.policy;
     std::vector<int32_t> proposals;
     DFlash2DraftDist draft_dist{};
-    const bool copied = copy_draft_ && !do_sample && !banned &&
+    const bool copied = copy_draft_ && !banned &&
                         policy.copy(anchor_token, cfg.num_proposals(), proposals);
     if (policy.copy_cooldown) --policy.copy_cooldown;
     // Timing decisions never change the random-number sequence of sampled requests.
@@ -1191,7 +1191,16 @@ DFlash2StepResult DFlash2Runtime::StepQwen35(
     const auto t0 = Clock::now();
     auto t1 = t0, t2 = t0, t3 = t0;
     if (two_stages && !plain) CaptureQwen35Stage(*q35_stages_.front(), session);
-    if (!plain && !copied && mtp_) {
+    if (!plain && copied) {
+        if (do_sample) {
+            // Copy proposals are deterministic point masses for exact rejection sampling.
+            draft_dist.top_k = 1;
+            draft_dist.ids = proposals;
+            draft_dist.counts.assign(B - 1, 1);
+            draft_dist.probs.assign(B - 1, 1.f);
+        }
+        t2 = t3 = Clock::now();
+    } else if (!plain && mtp_) {
         int32_t token = anchor_token;
         proposals.reserve(B - 1);
         for (int offset = 0; offset < B - 1; ++offset) {

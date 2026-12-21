@@ -88,7 +88,12 @@ function(aila_register_git_configure_dependency git_path_name)
     endif()
 endfunction()
 
-if(Git_FOUND)
+set(AILA_GIT_REVISION_OVERRIDE "" CACHE STRING
+    "Optional 40-hex git revision override for compatible AilaServer ABI handshakes")
+if(AILA_GIT_REVISION_OVERRIDE)
+    set(AILA_GIT_REVISION "${AILA_GIT_REVISION_OVERRIDE}")
+    set(AILA_GIT_REVISION_RESULT 0)
+elseif(Git_FOUND)
     execute_process(
         COMMAND "${GIT_EXECUTABLE}" rev-parse HEAD
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
