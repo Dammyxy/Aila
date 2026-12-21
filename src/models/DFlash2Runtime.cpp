@@ -8,6 +8,7 @@
 #include "../profile/Profiling.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
@@ -312,11 +313,45 @@ struct DFlash2Runtime::Q4StageState {
     }
 };
 
+struct DFlash2Runtime::Q35StageState {
+    Context* ctx = nullptr;
+    Qwen35HybridBackend* backend = nullptr;
+    bool is_first_stage = false;
+    bool is_last_stage = false;
+    int layer_begin = 0;
+    int layer_end = 0;
+    int num_stage_linear = 0;
+    Tensor gdn_state_ckpt;
+    Tensor gdn_conv_ckpt;
+    Tensor linear_inputs_dev;
+    std::vector<int> saved_conv_heads;
+    int saved_len = 0;
+
+    // Cross-stage DFlash2 tap capture buffers (only on non-tail stages that own >=1 tap layer).
+    std::vector<int> stage_tap_layer_indices;
+    std::vector<int> stage_tap_global_slots;
+    Tensor stage_aux_buf;      // [max(kPrefillChunkCap, B), num_stage_taps * H] bf16 on *ctx
+    Tensor stage_aux_tmp;      // transient prefill buffer on *ctx
+    Tensor tail_aux_recv_buf;  // [max(kPrefillChunkCap, B), num_stage_taps * H] bf16 on *tail_ctx
+    Tensor tail_aux_recv_tmp;  // transient prefill recv buffer on *tail_ctx
+
+    ~Q35StageState() {
+        if (ctx) {
+            try { ctx->synchronize(); } catch (...) {}
+        }
+    }
+};
+
 DFlash2Runtime::~DFlash2Runtime() {
     q4_stage0_slot1_.reset();
     q4_stages_.clear();
+    q35_stages_.clear();
     if (ctx_) {
         try { ctx_->synchronize(); } catch (...) {}
+        if (q35_anchor_embed_host_) {
+            try { ctx_->free_host(q35_anchor_embed_host_); } catch (...) {}
+            q35_anchor_embed_host_ = nullptr;
+        }
         if (q4_anchor_embed_host_) {
             try { ctx_->free_host(q4_anchor_embed_host_); } catch (...) {}
             q4_anchor_embed_host_ = nullptr;
@@ -374,35 +409,99 @@ void DFlash2Runtime::EnsureCommonBuffers(Context& ctx) {
                             greedy_partials_.size_bytes();
 }
 
-void DFlash2Runtime::EnsureQwen35Buffers(Context& ctx, Qwen35HybridBackend& target) {
-    const int B = draft_.Config().block_size;
-    const int num_layers = target.num_hidden_layers();
-    int num_linear = 0;
-    for (const auto& layer : target.layers_) {
-        if (layer.is_linear) ++num_linear;
-    }
-    q35_state_floats_ = static_cast<size_t>(target.linear_kv_heads_) *
-                        static_cast<size_t>(target.linear_head_dim_) *
-                        static_cast<size_t>(target.cfg_.linear_value_head_dim);
-    const int conv_rows = std::max(0, target.linear_conv_kernel_dim_ - 1);
-    q35_conv_floats_ = static_cast<size_t>(conv_rows) * static_cast<size_t>(target.linear_conv_channels_);
+void DFlash2Runtime::EnsureQwen35Buffers(Context& head_ctx, Qwen35HybridBackend& head_target) {
+    const auto& cfg = draft_.Config();
+    const int B = cfg.block_size;
+    const int H = cfg.hidden_size;
+    const int num_layers = head_target.num_hidden_layers();
 
-    if (num_linear > 0 && q35_state_floats_ > 0) {
-        q35_gdn_state_ckpt_ = Tensor::allocate(
-            ctx, {num_linear, static_cast<int64_t>(q35_state_floats_)}, aila::DType::f32);
-        runtime_device_bytes_ += q35_gdn_state_ckpt_.size_bytes();
+    q35_state_floats_ = static_cast<size_t>(head_target.linear_kv_heads_) *
+                        static_cast<size_t>(head_target.linear_head_dim_) *
+                        static_cast<size_t>(head_target.cfg_.linear_value_head_dim);
+    const int conv_rows = std::max(0, head_target.linear_conv_kernel_dim_ - 1);
+    q35_conv_floats_ = static_cast<size_t>(conv_rows) * static_cast<size_t>(head_target.linear_conv_channels_);
+
+    q35_stages_.clear();
+    auto add_stage = [&](Context& sctx, Qwen35HybridBackend& sb) {
+        auto st = std::make_unique<Q35StageState>();
+        st->ctx = &sctx;
+        st->backend = &sb;
+        st->is_first_stage = sb.pipeline_stage_config().is_first_stage();
+        st->is_last_stage = sb.pipeline_stage_config().is_last_stage();
+        st->layer_begin = sb.stage_layer_begin();
+        st->layer_end = sb.stage_layer_end();
+        int n_lin = 0;
+        for (int l = st->layer_begin; l < st->layer_end; ++l) {
+            if (sb.layers_[static_cast<size_t>(l)].is_linear) ++n_lin;
+        }
+        st->num_stage_linear = n_lin;
+        if (n_lin > 0 && q35_state_floats_ > 0) {
+            st->gdn_state_ckpt = Tensor::allocate(
+                sctx, {n_lin, static_cast<int64_t>(q35_state_floats_)}, aila::DType::f32);
+            runtime_device_bytes_ += st->gdn_state_ckpt.size_bytes();
+        }
+        if (n_lin > 0 && q35_conv_floats_ > 0) {
+            st->gdn_conv_ckpt = Tensor::allocate(
+                sctx, {n_lin, static_cast<int64_t>(q35_conv_floats_)}, aila::DType::f32);
+            runtime_device_bytes_ += st->gdn_conv_ckpt.size_bytes();
+        }
+        const int stage_layer_count = std::max(1, st->layer_end - st->layer_begin);
+        if (sb.linear_all_dim_ > 0) {
+            st->linear_inputs_dev = Tensor::allocate(
+                sctx, {stage_layer_count, B, sb.linear_all_dim_}, aila::DType::bf16);
+            runtime_device_bytes_ += st->linear_inputs_dev.size_bytes();
+        }
+        st->saved_conv_heads.assign(static_cast<size_t>(num_layers), 0);
+
+        if (!st->is_last_stage) {
+            for (int t = 0; t < cfg.num_taps(); ++t) {
+                const int tap_cap_idx = cfg.capture_layer_indices[static_cast<size_t>(t)];
+                // HybridLayerExecutor captures layer i when caps[tap] == i + 1.
+                const int owner_layer = tap_cap_idx - 1;
+                if (owner_layer >= st->layer_begin && owner_layer < st->layer_end) {
+                    st->stage_tap_layer_indices.push_back(tap_cap_idx);
+                    st->stage_tap_global_slots.push_back(t);
+                }
+            }
+            if (!st->stage_tap_layer_indices.empty()) {
+                const int nt = static_cast<int>(st->stage_tap_layer_indices.size());
+                const int cap_rows = std::max(kPrefillChunkCap, B);
+                st->stage_aux_buf = Tensor::allocate(sctx, {cap_rows, nt * H}, aila::DType::bf16);
+                st->tail_aux_recv_buf = Tensor::allocate(*ctx_, {cap_rows, nt * H}, aila::DType::bf16);
+                runtime_device_bytes_ += st->stage_aux_buf.size_bytes() + st->tail_aux_recv_buf.size_bytes();
+            }
+        }
+        q35_stages_.push_back(std::move(st));
+    };
+
+    add_stage(head_ctx, head_target);
+    if (head_target.is_pipeline_head()) {
+        for (auto& peer : head_target.pp_peers_) {
+            add_stage(*peer.ctx, *peer.backend);
+        }
+        // Keep block_ids_dev_ on Stage 0 (head_ctx) for target forwards.
+        block_ids_dev_ = Tensor::allocate(head_ctx, {std::max(kPrefillChunkCap, B)}, aila::DType::s32);
     }
-    if (num_linear > 0 && q35_conv_floats_ > 0) {
-        q35_gdn_conv_ckpt_ = Tensor::allocate(
-            ctx, {num_linear, static_cast<int64_t>(q35_conv_floats_)}, aila::DType::f32);
-        runtime_device_bytes_ += q35_gdn_conv_ckpt_.size_bytes();
+
+    const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
+    if (!q35_anchor_embed_host_) {
+        q35_anchor_embed_host_ = static_cast<uint8_t*>(ctx_->alloc_host(row_bytes));
     }
-    if (target.linear_all_dim_ > 0) {
-        q35_linear_inputs_dev_ = Tensor::allocate(
-            ctx, {num_layers, B, target.linear_all_dim_}, aila::DType::bf16);
-        runtime_device_bytes_ += q35_linear_inputs_dev_.size_bytes();
+    q35_mask_embeds_cached_ = false;
+    const int mask_id = cfg.mask_token_id;
+    const auto& emb = q35_draft_target_->embed_host_.valid()
+        ? q35_draft_target_->embed_host_
+        : head_target.embed_host_;
+    if (emb.valid() && mask_id >= 0 && mask_id < emb.shape[0]) {
+        std::vector<uint8_t> mask_rows(static_cast<size_t>(B - 1) * row_bytes);
+        const uint8_t* src_mask = emb.ptr + static_cast<size_t>(mask_id) * row_bytes;
+        for (int r = 0; r < B - 1; ++r) {
+            std::memcpy(mask_rows.data() + static_cast<size_t>(r) * row_bytes, src_mask, row_bytes);
+        }
+        ctx_->memcpy_h2d(static_cast<uint8_t*>(block_embeds_dev_.data()) + row_bytes,
+                         mask_rows.data(), mask_rows.size());
+        q35_mask_embeds_cached_ = true;
     }
-    q35_saved_conv_heads_.assign(static_cast<size_t>(num_layers), 0);
 }
 
 void DFlash2Runtime::EnsureQwen4ExpBuffers(Context& head_ctx, Qwen4ExpBnb4Backend& head_target) {
@@ -524,7 +623,9 @@ bool DFlash2Runtime::InitQwen35(Context& ctx,
                                 const std::string& draft_model_dir,
                                 const DFlash2LoadOptions& options,
                                 std::string* error_message) {
-    if (!draft_.Load(ctx, draft_model_dir, options, error_message)) {
+    Context& draft_ctx = target.is_pipeline_head() ? *target.pp_peers_.back().ctx : ctx;
+    Qwen35HybridBackend& draft_target = target.is_pipeline_head() ? *target.pp_peers_.back().backend : target;
+    if (!draft_.Load(draft_ctx, draft_model_dir, options, error_message)) {
         return false;
     }
     if (!ValidateDFlash2AgainstTarget(
@@ -532,13 +633,18 @@ bool DFlash2Runtime::InitQwen35(Context& ctx,
             target.num_hidden_layers(), error_message)) {
         return false;
     }
-    ctx_ = &ctx;
-    EnsureCommonBuffers(ctx);
+    ctx_ = &draft_ctx;
+    head_ctx_ = &ctx;
+    q35_head_target_ = &target;
+    q35_draft_target_ = &draft_target;
+    EnsureCommonBuffers(draft_ctx);
     EnsureQwen35Buffers(ctx, target);
     stats_.Reset(draft_.Config().num_proposals());
-    AILA_LOG_INFO("[DFlash2Runtime] Initialized for Qwen3.5 target: runtime_scratch=%.1fMB draft_vram=%.1fMB",
+    AILA_LOG_INFO("[DFlash2Runtime] Initialized for Qwen3.5 target (pp_stages=%zu): runtime_scratch=%.1fMB draft_vram=%.1fMB draft_host=%.1fMB",
+                  q35_stages_.size(),
                   static_cast<double>(runtime_device_bytes_) / (1024.0 * 1024.0),
-                  static_cast<double>(draft_.WeightDeviceBytes()) / (1024.0 * 1024.0));
+                  static_cast<double>(draft_.WeightDeviceBytes()) / (1024.0 * 1024.0),
+                  static_cast<double>(draft_.WeightHostBytes()) / (1024.0 * 1024.0));
     return true;
 }
 
@@ -606,26 +712,103 @@ void DFlash2Runtime::GreedyRows(Context& ctx,
     }
 }
 
-void DFlash2Runtime::CaptureQwen35Gdn(Context& ctx,
-                                      Qwen35HybridBackend& target,
-                                      Qwen35HybridBackend::Session& session) {
-    q35_saved_len_ = session.currentLength_;
+Qwen35HybridBackend::Session& DFlash2Runtime::Q35StageSession(
+    Qwen35HybridBackend::Session& head_sess, size_t stage_idx) {
+    if (stage_idx == 0) return head_sess;
+    if (stage_idx - 1 >= head_sess.peer_sessions_.size() || !head_sess.peer_sessions_[stage_idx - 1]) {
+        throw std::runtime_error("DFlash2 Qwen3.5 PP peer session missing");
+    }
+    return *head_sess.peer_sessions_[stage_idx - 1];
+}
+
+void DFlash2Runtime::MergeQ35PeerAuxTapsToTail(
+    Qwen35HybridBackend& head_target, bf16* tail_dst_dev, int rows) {
+    if (rows <= 0 || q35_stages_.size() <= 1 || !head_target.pp_transport_) return;
+    const auto& cfg = draft_.Config();
+    const int H = cfg.hidden_size;
+    const int total_taps = cfg.num_taps();
+    Context& dctx = *ctx_;
+
+    for (size_t s = 0; s + 1 < q35_stages_.size(); ++s) {
+        auto& st = *q35_stages_[s];
+        const int local_taps = static_cast<int>(st.stage_tap_layer_indices.size());
+        if (local_taps == 0) continue;
+
+        const bf16* src_stage = st.stage_aux_tmp.valid()
+            ? st.stage_aux_tmp.data_as<bf16>()
+            : st.stage_aux_buf.data_as<bf16>();
+        const size_t copy_bytes = static_cast<size_t>(rows) * static_cast<size_t>(local_taps) *
+                                  static_cast<size_t>(H) * sizeof(bf16);
+
+        bf16* recv_ptr = st.tail_aux_recv_buf.data_as<bf16>();
+        if (rows > st.tail_aux_recv_buf.shape(0)) {
+            st.tail_aux_recv_tmp = Tensor::allocate(dctx, {rows, local_taps * H}, aila::DType::bf16);
+            recv_ptr = st.tail_aux_recv_tmp.data_as<bf16>();
+        }
+        head_target.pp_transport_->CopyDeviceToDevice(*st.ctx, src_stage, dctx, recv_ptr, copy_bytes);
+
+        std::array<int, 16> slot_map{};
+        for (int lt = 0; lt < local_taps && lt < 16; ++lt) {
+            slot_map[static_cast<size_t>(lt)] = st.stage_tap_global_slots[static_cast<size_t>(lt)];
+        }
+        if ((H % 8) == 0) {
+            const int h_vec8 = H / 8;
+            const size_t total_items = static_cast<size_t>(rows) * static_cast<size_t>(local_taps) * static_cast<size_t>(h_vec8);
+            using vec8 = sycl::vec<bf16, 8>;
+            const vec8* src8 = reinterpret_cast<const vec8*>(recv_ptr);
+            vec8* dst8 = reinterpret_cast<vec8*>(tail_dst_dev);
+            dctx.queue().submit([&](sycl::handler& cgh) {
+                cgh.parallel_for(sycl::range<1>(total_items), [=](sycl::id<1> idx) {
+                    const size_t i = idx[0];
+                    const size_t v = i % static_cast<size_t>(h_vec8);
+                    const size_t rl = i / static_cast<size_t>(h_vec8);
+                    const size_t lt = rl % static_cast<size_t>(local_taps);
+                    const size_t r = rl / static_cast<size_t>(local_taps);
+                    const size_t gt = static_cast<size_t>(slot_map[lt]);
+                    dst8[(r * static_cast<size_t>(total_taps) + gt) * static_cast<size_t>(h_vec8) + v] = src8[i];
+                });
+            });
+        } else {
+            const size_t total_items = static_cast<size_t>(rows) * static_cast<size_t>(local_taps) * static_cast<size_t>(H);
+            const bf16* src_p = recv_ptr;
+            bf16* dst_p = tail_dst_dev;
+            dctx.queue().submit([&](sycl::handler& cgh) {
+                cgh.parallel_for(sycl::range<1>(total_items), [=](sycl::id<1> idx) {
+                    const size_t i = idx[0];
+                    const size_t d = i % static_cast<size_t>(H);
+                    const size_t rl = i / static_cast<size_t>(H);
+                    const size_t lt = rl % static_cast<size_t>(local_taps);
+                    const size_t r = rl / static_cast<size_t>(local_taps);
+                    const size_t gt = static_cast<size_t>(slot_map[lt]);
+                    dst_p[(r * static_cast<size_t>(total_taps) + gt) * static_cast<size_t>(H) + d] = src_p[i];
+                });
+            });
+        }
+        if (st.tail_aux_recv_tmp.valid()) {
+            dctx.synchronize();
+            st.tail_aux_recv_tmp = Tensor{};
+        }
+    }
+}
+
+void DFlash2Runtime::CaptureQwen35Stage(Q35StageState& st,
+                                        Qwen35HybridBackend::Session& session) {
+    st.saved_len = session.currentLength_;
     int lin_idx = 0;
-    const size_t num_layers = target.layers_.size();
-    for (size_t l = 0; l < num_layers; ++l) {
-        const auto& layer = target.layers_[l];
-        auto& lc = session.layerCaches_[l];
-        q35_saved_conv_heads_[l] = lc.linear_conv_head;
+    for (int l = st.layer_begin; l < st.layer_end; ++l) {
+        const auto& layer = st.backend->layers_[static_cast<size_t>(l)];
+        auto& lc = session.layerCaches_[static_cast<size_t>(l)];
+        st.saved_conv_heads[static_cast<size_t>(l)] = lc.linear_conv_head;
         if (!layer.is_linear) continue;
-        if (lc.linear_state.valid() && q35_gdn_state_ckpt_.valid()) {
-            ctx.queue().memcpy(
-                q35_gdn_state_ckpt_.data_as<float>() + static_cast<size_t>(lin_idx) * q35_state_floats_,
+        if (lc.linear_state.valid() && st.gdn_state_ckpt.valid()) {
+            st.ctx->queue().memcpy(
+                st.gdn_state_ckpt.data_as<float>() + static_cast<size_t>(lin_idx) * q35_state_floats_,
                 lc.linear_state.data(),
                 q35_state_floats_ * sizeof(float));
         }
-        if (lc.linear_conv_state.valid() && q35_gdn_conv_ckpt_.valid()) {
-            ctx.queue().memcpy(
-                q35_gdn_conv_ckpt_.data_as<float>() + static_cast<size_t>(lin_idx) * q35_conv_floats_,
+        if (lc.linear_conv_state.valid() && st.gdn_conv_ckpt.valid()) {
+            st.ctx->queue().memcpy(
+                st.gdn_conv_ckpt.data_as<float>() + static_cast<size_t>(lin_idx) * q35_conv_floats_,
                 lc.linear_conv_state.data(),
                 q35_conv_floats_ * sizeof(float));
         }
@@ -633,41 +816,95 @@ void DFlash2Runtime::CaptureQwen35Gdn(Context& ctx,
     }
 }
 
-void DFlash2Runtime::RestoreAndReplayQwen35Gdn(Context& ctx,
-                                               Qwen35HybridBackend& target,
-                                               Qwen35HybridBackend::Session& session,
-                                               int commit_len) {
+void DFlash2Runtime::CaptureQwen35Gdn(Context& /*ctx*/,
+                                      Qwen35HybridBackend& head_target,
+                                      Qwen35HybridBackend::Session& head_session) {
+    const size_t n = q35_stages_.size();
+    if (n == 1) {
+        CaptureQwen35Stage(*q35_stages_[0], head_session);
+        return;
+    }
+    for (size_t s = 1; s < n; ++s) {
+        auto& peer = head_target.pp_peers_[s - 1];
+        peer.worker->Submit([&, s]() {
+            CaptureQwen35Stage(*q35_stages_[s], Q35StageSession(head_session, s));
+        });
+    }
+    std::exception_ptr first_err;
+    try {
+        CaptureQwen35Stage(*q35_stages_[0], head_session);
+    } catch (...) {
+        first_err = std::current_exception();
+    }
+    for (size_t s = 1; s < n; ++s) {
+        std::exception_ptr err = head_target.pp_peers_[s - 1].worker->Wait();
+        if (!first_err && err) first_err = err;
+    }
+    if (first_err) std::rethrow_exception(first_err);
+}
+
+void DFlash2Runtime::RestoreAndReplayQwen35Stage(Q35StageState& st,
+                                                 Qwen35HybridBackend::Session& session,
+                                                 int commit_len) {
     int lin_idx = 0;
     const int B = draft_.Config().block_size;
-    const size_t num_layers = target.layers_.size();
-    for (size_t l = 0; l < num_layers; ++l) {
-        auto& layer = target.layers_[l];
-        auto& lc = session.layerCaches_[l];
-        lc.linear_conv_head = q35_saved_conv_heads_[l];
+    for (int l = st.layer_begin; l < st.layer_end; ++l) {
+        auto& layer = st.backend->layers_[static_cast<size_t>(l)];
+        auto& lc = session.layerCaches_[static_cast<size_t>(l)];
+        lc.linear_conv_head = st.saved_conv_heads[static_cast<size_t>(l)];
         if (!layer.is_linear) continue;
-        if (lc.linear_state.valid() && q35_gdn_state_ckpt_.valid()) {
-            ctx.queue().memcpy(
+        if (lc.linear_state.valid() && st.gdn_state_ckpt.valid()) {
+            st.ctx->queue().memcpy(
                 lc.linear_state.data(),
-                q35_gdn_state_ckpt_.data_as<float>() + static_cast<size_t>(lin_idx) * q35_state_floats_,
+                st.gdn_state_ckpt.data_as<float>() + static_cast<size_t>(lin_idx) * q35_state_floats_,
                 q35_state_floats_ * sizeof(float));
             lc.device_state_dirty = true;
         }
-        if (lc.linear_conv_state.valid() && q35_gdn_conv_ckpt_.valid()) {
-            ctx.queue().memcpy(
+        if (lc.linear_conv_state.valid() && st.gdn_conv_ckpt.valid()) {
+            st.ctx->queue().memcpy(
                 lc.linear_conv_state.data(),
-                q35_gdn_conv_ckpt_.data_as<float>() + static_cast<size_t>(lin_idx) * q35_conv_floats_,
+                st.gdn_conv_ckpt.data_as<float>() + static_cast<size_t>(lin_idx) * q35_conv_floats_,
                 q35_conv_floats_ * sizeof(float));
         }
-        if (commit_len > 0 && target.use_delta_linear_) {
-            bf16* saved_lin_ptr = q35_linear_inputs_dev_.data_as<bf16>() +
-                                  l * static_cast<size_t>(B) * static_cast<size_t>(target.linear_all_dim_);
-            Tensor lin_view = Tensor::view(ctx, saved_lin_ptr, {commit_len, target.linear_all_dim_}, aila::DType::bf16);
-            target.run_linear_delta_prefill_gpu_batched(
-                ctx, layer, lc, lin_view, target.buf_.attn_out, commit_len);
+        if (commit_len > 0 && st.backend->use_delta_linear_) {
+            const size_t local_slot = static_cast<size_t>(l - st.layer_begin);
+            bf16* saved_lin_ptr = st.linear_inputs_dev.data_as<bf16>() +
+                                  local_slot * static_cast<size_t>(B) * static_cast<size_t>(st.backend->linear_all_dim_);
+            Tensor lin_view = Tensor::view(*st.ctx, saved_lin_ptr, {commit_len, st.backend->linear_all_dim_}, aila::DType::bf16);
+            st.backend->run_linear_delta_prefill_gpu_batched(
+                *st.ctx, layer, lc, lin_view, st.backend->buf_.attn_out, commit_len);
         }
         ++lin_idx;
     }
-    session.currentLength_ = q35_saved_len_ + commit_len;
+    session.currentLength_ = st.saved_len + commit_len;
+}
+
+void DFlash2Runtime::RestoreAndReplayQwen35Gdn(Context& /*ctx*/,
+                                               Qwen35HybridBackend& head_target,
+                                               Qwen35HybridBackend::Session& head_session,
+                                               int commit_len) {
+    const size_t n = q35_stages_.size();
+    if (n == 1) {
+        RestoreAndReplayQwen35Stage(*q35_stages_[0], head_session, commit_len);
+        return;
+    }
+    for (size_t s = 1; s < n; ++s) {
+        auto& peer = head_target.pp_peers_[s - 1];
+        peer.worker->Submit([&, s]() {
+            RestoreAndReplayQwen35Stage(*q35_stages_[s], Q35StageSession(head_session, s), commit_len);
+        });
+    }
+    std::exception_ptr first_err;
+    try {
+        RestoreAndReplayQwen35Stage(*q35_stages_[0], head_session, commit_len);
+    } catch (...) {
+        first_err = std::current_exception();
+    }
+    for (size_t s = 1; s < n; ++s) {
+        std::exception_ptr err = head_target.pp_peers_[s - 1].worker->Wait();
+        if (!first_err && err) first_err = err;
+    }
+    if (first_err) std::rethrow_exception(first_err);
 }
 
 int32_t DFlash2Runtime::PrefillQwen35(Context& ctx,
@@ -681,11 +918,20 @@ int32_t DFlash2Runtime::PrefillQwen35(Context& ctx,
     }
     state.Reset();
     const auto& cfg = draft_.Config();
+    Context& dctx = ctx_ ? *ctx_ : ctx;
 
     struct CaptureGuard {
-        Qwen35HybridBackend& b;
-        ~CaptureGuard() { b.dflash2_capture_ = {}; }
-    } guard{target};
+        std::vector<std::unique_ptr<Q35StageState>>& stages;
+        ~CaptureGuard() {
+            for (auto& st : stages) {
+                st->backend->dflash2_capture_ = {};
+                if (st->stage_aux_tmp.valid()) {
+                    try { st->ctx->synchronize(); } catch (...) {}
+                    st->stage_aux_tmp = Tensor{};
+                }
+            }
+        }
+    } guard{q35_stages_};
 
     Tensor* last_logits = nullptr;
     const int total = static_cast<int>(prompt_tokens.size());
@@ -698,27 +944,58 @@ int32_t DFlash2Runtime::PrefillQwen35(Context& ctx,
     int q35_aux_cap = kPrefillChunkCap;
     if (max_q35_chunk > kPrefillChunkCap) {
         q35_ids_tmp = Tensor::allocate(ctx, {max_q35_chunk}, aila::DType::s32);
-        q35_aux_tmp = Tensor::allocate(ctx, {max_q35_chunk, cfg.num_taps() * cfg.hidden_size}, aila::DType::bf16);
+        q35_aux_tmp = Tensor::allocate(dctx, {max_q35_chunk, cfg.num_taps() * cfg.hidden_size}, aila::DType::bf16);
         q35_ids_ptr = q35_ids_tmp.data_as<int32_t>();
         q35_aux_ptr = q35_aux_tmp.data_as<bf16>();
         q35_aux_cap = max_q35_chunk;
+        for (size_t s = 0; s + 1 < q35_stages_.size(); ++s) {
+            auto& st = *q35_stages_[s];
+            if (!st.stage_tap_layer_indices.empty()) {
+                const int nt = static_cast<int>(st.stage_tap_layer_indices.size());
+                st.stage_aux_tmp = Tensor::allocate(*st.ctx, {max_q35_chunk, nt * cfg.hidden_size}, aila::DType::bf16);
+            }
+        }
     }
     for (int off = 0; off < total; off += q35_chunk_cap) {
         const int chunk = std::min(q35_chunk_cap, total - off);
         const int start_pos = session.CurrentLength();
+        const int remaining_after = total - (off + chunk);
         ctx.memcpy_h2d(q35_ids_ptr, prompt_tokens.data() + off,
                        static_cast<size_t>(chunk) * sizeof(int32_t));
-        target.dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
-        target.dflash2_capture_.aux_hidden_concat_dev = q35_aux_ptr;
-        target.dflash2_capture_.aux_max_rows = q35_aux_cap;
-        target.dflash2_capture_.linear_inputs_dev = nullptr;
-        target.dflash2_capture_.linear_inputs_stride = 0;
+        for (auto& st : q35_stages_) {
+            if (st->is_last_stage) {
+                st->backend->dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
+                st->backend->dflash2_capture_.aux_hidden_concat_dev = q35_aux_ptr;
+                st->backend->dflash2_capture_.aux_max_rows = q35_aux_cap;
+                st->backend->dflash2_capture_.aux_row_offset = 0;
+            } else if (!st->stage_tap_layer_indices.empty()) {
+                bf16* st_aux = st->stage_aux_tmp.valid() ? st->stage_aux_tmp.data_as<bf16>()
+                                                         : st->stage_aux_buf.data_as<bf16>();
+                st->backend->dflash2_capture_.capture_layer_indices = &st->stage_tap_layer_indices;
+                st->backend->dflash2_capture_.aux_hidden_concat_dev = st_aux;
+                st->backend->dflash2_capture_.aux_max_rows = q35_aux_cap;
+                st->backend->dflash2_capture_.aux_row_offset = 0;
+            } else {
+                st->backend->dflash2_capture_ = {};
+            }
+            st->backend->dflash2_capture_.linear_inputs_dev = nullptr;
+            st->backend->dflash2_capture_.linear_inputs_stride = 0;
+            st->backend->dflash2_capture_.linear_layer_offset = st->layer_begin;
+        }
 
-        last_logits = &target.Forward(ctx, session, q35_ids_ptr, chunk,
-                                      prompt_tokens.data() + off);
+        ForwardOptions opts;
+        opts.snapshot_policy = SnapshotPolicy::None;
+        opts.need_logits = (remaining_after == 0);
+        opts.prefill_remaining = remaining_after;
+        opts.host_token_ids = prompt_tokens.data() + off;
+        opts.keep_logits_on_tail_stage = target.is_pipeline_head();
+        last_logits = &target.Forward(ctx, session, q35_ids_ptr, chunk, opts);
 
         const auto tc0 = Clock::now();
-        draft_.AppendTargetContext(ctx, state, q35_aux_ptr, start_pos, chunk);
+        if (target.is_pipeline_head()) {
+            MergeQ35PeerAuxTapsToTail(target, q35_aux_ptr, chunk);
+        }
+        draft_.AppendTargetContext(dctx, state, q35_aux_ptr, start_pos, chunk);
         stats_.prefill_ctx_ms += elapsed_ms(tc0, Clock::now());
     }
     if (q35_aux_tmp.valid()) {
@@ -729,20 +1006,20 @@ int32_t DFlash2Runtime::PrefillQwen35(Context& ctx,
     const std::vector<int>* banned = (sampling && sampling->banned_tokens && !sampling->banned_tokens->empty())
         ? sampling->banned_tokens : nullptr;
     if (banned) {
-        ::ops::mask_banned_logits_bf16(ctx, *last_logits, 1, V, *banned);
+        ::ops::mask_banned_logits_bf16(dctx, *last_logits, 1, V, *banned);
     }
     if (sampling && sampling->do_sample && sampling->rng) {
         const int eff_k = (sampling->top_k <= 0 || sampling->top_k > V) ? V : sampling->top_k;
         std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
         const float u0 = uniform(*sampling->rng);
         aurex::sample_topk_topp_bf16(
-            ctx.aurex(), last_logits->data_as<bf16>(), V,
+            dctx.aurex(), last_logits->data_as<bf16>(), V,
             sampling->inv_temperature, eff_k, sampling->top_p, u0,
             sample_ids_host_).wait_and_throw();
         return sample_ids_host_[0];
     }
     std::vector<int32_t> first_tok;
-    GreedyRows(ctx, last_logits->data_as<bf16>(), 1, V, first_tok);
+    GreedyRows(dctx, last_logits->data_as<bf16>(), 1, V, first_tok);
     return first_tok[0];
 }
 
@@ -767,19 +1044,44 @@ DFlash2StepResult DFlash2Runtime::StepQwen35(
     const int V = cfg.vocab_size;
     const int start_pos = session.CurrentLength();
 
+    Context& dctx = ctx_ ? *ctx_ : ctx;
+    Qwen35HybridBackend& dtarget = q35_draft_target_ ? *q35_draft_target_ : target;
+    const auto& emb_host = dtarget.embed_host_.valid() ? dtarget.embed_host_ : target.embed_host_;
+
     const auto t0 = Clock::now();
-    std::vector<int32_t> block_ids_host(static_cast<size_t>(B), cfg.mask_token_id);
-    block_ids_host[0] = anchor_token;
-    ctx.memcpy_h2d(block_ids_dev_.data(), block_ids_host.data(), static_cast<size_t>(B) * sizeof(int32_t));
-    target.EmbedTokens(ctx, block_ids_dev_.data_as<int>(), B, block_embeds_dev_, block_ids_host.data());
+    if (q35_mask_embeds_cached_ && emb_host.valid() && q35_anchor_embed_host_ &&
+        anchor_token >= 0 && anchor_token < emb_host.shape[0]) {
+        const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
+        std::memcpy(q35_anchor_embed_host_,
+                    emb_host.ptr + static_cast<size_t>(anchor_token) * row_bytes,
+                    row_bytes);
+        (void)dctx.memcpy_h2d_async(block_embeds_dev_.data(), q35_anchor_embed_host_, row_bytes);
+    } else {
+        std::vector<int32_t> block_ids_host(static_cast<size_t>(B), cfg.mask_token_id);
+        block_ids_host[0] = anchor_token;
+        ctx.memcpy_h2d(block_ids_dev_.data(), block_ids_host.data(), static_cast<size_t>(B) * sizeof(int32_t));
+        if (target.is_pipeline_head() && target.pp_transport_) {
+            target.ensure_runtime_buffers(ctx, B);
+            target.EmbedTokens(ctx, block_ids_dev_.data_as<int>(), B, target.buf_.hidden, block_ids_host.data());
+            if (target.embed_h2d_event_ != sycl::event{}) {
+                target.embed_h2d_event_.wait_and_throw();
+                target.embed_h2d_event_ = sycl::event{};
+            }
+            target.pp_transport_->CopyDeviceToDevice(
+                ctx, target.buf_.hidden.data(), dctx, block_embeds_dev_.data(),
+                static_cast<size_t>(B) * static_cast<size_t>(H) * sizeof(bf16));
+        } else {
+            target.EmbedTokens(ctx, block_ids_dev_.data_as<int>(), B, block_embeds_dev_, block_ids_host.data());
+        }
+    }
     const auto t1 = Clock::now();
 
-    Tensor& draft_hidden = draft_.ForwardBlock(ctx, state, block_embeds_dev_.data_as<bf16>(), start_pos);
+    Tensor& draft_hidden = draft_.ForwardBlock(dctx, state, block_embeds_dev_.data_as<bf16>(), start_pos);
     const auto t2 = Clock::now();
 
     bf16* pred_hidden_ptr = draft_hidden.data_as<bf16>() + H;
-    Tensor pred_hidden_view = Tensor::view(ctx, pred_hidden_ptr, {B - 1, H}, aila::DType::bf16);
-    target.ForwardLmHead(ctx, pred_hidden_view, draft_logits_dev_, B - 1);
+    Tensor pred_hidden_view = Tensor::view(dctx, pred_hidden_ptr, {B - 1, H}, aila::DType::bf16);
+    dtarget.ForwardLmHead(dctx, pred_hidden_view, draft_logits_dev_, B - 1);
     const auto t3 = Clock::now();
 
     const bool do_sample = (sampling != nullptr && sampling->do_sample && sampling->rng != nullptr);
@@ -787,7 +1089,7 @@ DFlash2StepResult DFlash2Runtime::StepQwen35(
         ? sampling->banned_tokens : nullptr;
     std::vector<int32_t> proposals;
     DFlash2DraftDist draft_dist{};
-    draft_.SelectTokensFromLogits(ctx, pred_hidden_ptr, draft_logits_dev_.data_as<bf16>(),
+    draft_.SelectTokensFromLogits(dctx, pred_hidden_ptr, draft_logits_dev_.data_as<bf16>(),
                                   anchor_token, proposals,
                                   (do_sample || banned) ? sampling : nullptr,
                                   do_sample ? &draft_dist : nullptr);
@@ -798,27 +1100,51 @@ DFlash2StepResult DFlash2Runtime::StepQwen35(
     for (int j = 0; j < B - 1; ++j) {
         verify_ids_host[static_cast<size_t>(j + 1)] = proposals[static_cast<size_t>(j)];
     }
-    ctx.memcpy_h2d(block_ids_dev_.data(), verify_ids_host.data(), static_cast<size_t>(B) * sizeof(int32_t));
+    if (!target.embed_host_.valid()) {
+        ctx.memcpy_h2d(block_ids_dev_.data(), verify_ids_host.data(), static_cast<size_t>(B) * sizeof(int32_t));
+    }
     CaptureQwen35Gdn(ctx, target, session);
 
     Tensor* verify_logits = nullptr;
     {
         struct CaptureGuard {
-            Qwen35HybridBackend& b;
-            ~CaptureGuard() { b.dflash2_capture_ = {}; }
-        } guard{target};
+            std::vector<std::unique_ptr<Q35StageState>>& stages;
+            ~CaptureGuard() {
+                for (auto& st : stages) {
+                    st->backend->dflash2_capture_ = {};
+                }
+            }
+        } guard{q35_stages_};
 
-        target.dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
-        target.dflash2_capture_.aux_hidden_concat_dev = aux_capture_buf_.data_as<bf16>();
-        target.dflash2_capture_.aux_max_rows = B;
-        target.dflash2_capture_.linear_inputs_dev = q35_linear_inputs_dev_.data_as<bf16>();
-        target.dflash2_capture_.linear_inputs_stride = B;
+        for (auto& st : q35_stages_) {
+            if (st->is_last_stage) {
+                st->backend->dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
+                st->backend->dflash2_capture_.aux_hidden_concat_dev = aux_capture_buf_.data_as<bf16>();
+                st->backend->dflash2_capture_.aux_max_rows = B;
+            } else if (!st->stage_tap_layer_indices.empty()) {
+                st->backend->dflash2_capture_.capture_layer_indices = &st->stage_tap_layer_indices;
+                st->backend->dflash2_capture_.aux_hidden_concat_dev = st->stage_aux_buf.data_as<bf16>();
+                st->backend->dflash2_capture_.aux_max_rows = B;
+            } else {
+                st->backend->dflash2_capture_ = {};
+            }
+            st->backend->dflash2_capture_.aux_row_offset = 0;
+            st->backend->dflash2_capture_.linear_inputs_dev = st->linear_inputs_dev.data_as<bf16>();
+            st->backend->dflash2_capture_.linear_inputs_stride = B;
+            st->backend->dflash2_capture_.linear_layer_offset = st->layer_begin;
+        }
 
-        verify_logits = &target.ForwardLegacyLogits(ctx, session, block_ids_dev_.data_as<int>(), B);
+        ForwardOptions opts;
+        opts.snapshot_policy = SnapshotPolicy::None;
+        opts.need_logits = true;
+        opts.host_token_ids = verify_ids_host.data();
+        opts.keep_logits_on_tail_stage = target.is_pipeline_head();
+        verify_logits = &target.ForwardImpl(ctx, session, block_ids_dev_.data_as<int>(), B,
+                                            /*lastTokenOnly=*/false, opts);
     }
 
     if (banned) {
-        ::ops::mask_banned_logits_bf16(ctx, *verify_logits, B, V, *banned);
+        ::ops::mask_banned_logits_bf16(dctx, *verify_logits, B, V, *banned);
     }
     if (do_sample) {
         const int eff_k = (sampling->top_k <= 0 || sampling->top_k > V) ? V : sampling->top_k;
@@ -826,7 +1152,7 @@ DFlash2StepResult DFlash2Runtime::StepQwen35(
         std::vector<float> u_target(static_cast<size_t>(B), 0.0f);
         for (int r = 0; r < B; ++r) u_target[static_cast<size_t>(r)] = uniform(*sampling->rng);
         aurex::sample_topk_topp_rows_bf16(
-            ctx.aurex(), verify_logits->data_as<bf16>(), B, V,
+            dctx.aurex(), verify_logits->data_as<bf16>(), B, V,
             sampling->inv_temperature, eff_k, sampling->top_p, u_target.data(),
             sample_ids_host_, target_topk_ids_host_, target_topk_probs_host_).wait_and_throw();
         const auto t5_s = Clock::now();
@@ -898,7 +1224,7 @@ DFlash2StepResult DFlash2Runtime::StepQwen35(
         (void)t5_s;
     } else {
         std::vector<int32_t> target_top1;
-        GreedyRows(ctx, verify_logits->data_as<bf16>(), B, V, target_top1);
+        GreedyRows(dctx, verify_logits->data_as<bf16>(), B, V, target_top1);
         evaluate_linear_block_verify(proposals, target_top1, B, max_emit_tokens, is_eos, res);
     }
     const auto t5 = Clock::now();
@@ -910,7 +1236,10 @@ DFlash2StepResult DFlash2Runtime::StepQwen35(
     const auto t7 = Clock::now();
 
     if (res.commit_len > 0) {
-        draft_.AppendTargetContext(ctx, state, aux_capture_buf_.data_as<bf16>(),
+        if (target.is_pipeline_head()) {
+            MergeQ35PeerAuxTapsToTail(target, aux_capture_buf_.data_as<bf16>(), res.commit_len);
+        }
+        draft_.AppendTargetContext(dctx, state, aux_capture_buf_.data_as<bf16>(),
                                    start_pos, res.commit_len);
     }
     const auto t8 = Clock::now();
@@ -2562,13 +2891,14 @@ void DFlash2Runtime::EndAuxCapture(Qwen4ExpBnb4Backend& target) noexcept {
     }
 }
 
-void DFlash2Runtime::BeginAuxCapture(Context& ctx, Qwen35HybridBackend& target, int count) {
+void DFlash2Runtime::BeginAuxCapture(Context& ctx, Qwen35HybridBackend& /*target*/, int count) {
     if (!IsReady() || count <= 0) return;
+    Context& dctx = ctx_ ? *ctx_ : ctx;
     const auto& cfg = draft_.Config();
     bf16* dst = aux_capture_buf_.data_as<bf16>();
     int cap = std::max(kPrefillChunkCap, cfg.block_size);
     if (count > cap) {
-        aux_capture_tmp_ = Tensor::allocate(ctx, {count, cfg.num_taps() * cfg.hidden_size}, aila::DType::bf16);
+        aux_capture_tmp_ = Tensor::allocate(dctx, {count, cfg.num_taps() * cfg.hidden_size}, aila::DType::bf16);
         dst = aux_capture_tmp_.data_as<bf16>();
         cap = count;
     } else {
@@ -2576,15 +2906,39 @@ void DFlash2Runtime::BeginAuxCapture(Context& ctx, Qwen35HybridBackend& target, 
     }
     aux_capture_active_rows_ = count;
     aux_capture_row_offset_ = 0;
-    target.dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
-    target.dflash2_capture_.aux_hidden_concat_dev = dst;
-    target.dflash2_capture_.aux_max_rows = cap;
-    target.dflash2_capture_.linear_inputs_dev = nullptr;
-    target.dflash2_capture_.linear_inputs_stride = 0;
+    for (auto& st : q35_stages_) {
+        if (st->is_last_stage) {
+            st->backend->dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
+            st->backend->dflash2_capture_.aux_hidden_concat_dev = dst;
+            st->backend->dflash2_capture_.aux_max_rows = cap;
+            st->backend->dflash2_capture_.aux_row_offset = 0;
+        } else if (!st->stage_tap_layer_indices.empty()) {
+            const int nt = static_cast<int>(st->stage_tap_layer_indices.size());
+            bf16* st_dst = st->stage_aux_buf.data_as<bf16>();
+            if (count > st->stage_aux_buf.shape(0)) {
+                st->stage_aux_tmp = Tensor::allocate(*st->ctx, {count, nt * cfg.hidden_size}, aila::DType::bf16);
+                st_dst = st->stage_aux_tmp.data_as<bf16>();
+            } else {
+                st->stage_aux_tmp = Tensor{};
+            }
+            st->backend->dflash2_capture_.capture_layer_indices = &st->stage_tap_layer_indices;
+            st->backend->dflash2_capture_.aux_hidden_concat_dev = st_dst;
+            st->backend->dflash2_capture_.aux_max_rows = cap;
+            st->backend->dflash2_capture_.aux_row_offset = 0;
+        } else {
+            st->backend->dflash2_capture_ = {};
+        }
+        st->backend->dflash2_capture_.linear_inputs_dev = nullptr;
+        st->backend->dflash2_capture_.linear_inputs_stride = 0;
+        st->backend->dflash2_capture_.linear_layer_offset = st->layer_begin;
+    }
 }
 
 void DFlash2Runtime::EndAuxCapture(Qwen35HybridBackend& target) noexcept {
     target.dflash2_capture_ = {};
+    for (auto& st : q35_stages_) {
+        st->backend->dflash2_capture_ = {};
+    }
 }
 
 void DFlash2Runtime::CommitAuxCapture(Context& ctx, DFlash2DraftModel::State& state,
@@ -2599,6 +2953,8 @@ void DFlash2Runtime::CommitAuxCapture(Context& ctx, DFlash2DraftModel::State& st
     if (cap_rows > 0) {
         if (q4_head_target_ && q4_stages_.size() > 1) {
             MergePeerAuxTapsToTail(*q4_head_target_, src, cap_rows, /*use_l0_decode_path=*/false);
+        } else if (q35_head_target_ && q35_stages_.size() > 1) {
+            MergeQ35PeerAuxTapsToTail(*q35_head_target_, src, cap_rows);
         }
         draft_.AppendTargetContext(dctx, state, src, start_pos + cap_off, cap_rows);
     }
@@ -2607,6 +2963,9 @@ void DFlash2Runtime::CommitAuxCapture(Context& ctx, DFlash2DraftModel::State& st
         aux_capture_tmp_ = Tensor{};
     }
     for (auto& st : q4_stages_) {
+        st->stage_aux_tmp = Tensor{};
+    }
+    for (auto& st : q35_stages_) {
         st->stage_aux_tmp = Tensor{};
     }
     stats_.prefill_ctx_ms += elapsed_ms(tc0, Clock::now());

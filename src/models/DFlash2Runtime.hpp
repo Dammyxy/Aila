@@ -228,6 +228,11 @@ private:
     void GreedyRows(Context& ctx, const bf16* logits_dev, int rows, int vocab,
                     std::vector<int32_t>& out_ids);
 
+    struct Q35StageState;
+    Qwen35HybridBackend::Session& Q35StageSession(Qwen35HybridBackend::Session& head_sess, size_t stage_idx);
+    void MergeQ35PeerAuxTapsToTail(Qwen35HybridBackend& head_target, bf16* tail_dst_dev, int rows);
+    void CaptureQwen35Stage(Q35StageState& st, Qwen35HybridBackend::Session& session);
+    void RestoreAndReplayQwen35Stage(Q35StageState& st, Qwen35HybridBackend::Session& session, int commit_len);
     void CaptureQwen35Gdn(Context& ctx, Qwen35HybridBackend& target,
                           Qwen35HybridBackend::Session& session);
     void RestoreAndReplayQwen35Gdn(Context& ctx, Qwen35HybridBackend& target,
@@ -287,12 +292,12 @@ private:
     float* target_topk_probs_host_ = nullptr;
     int sample_host_max_rows_ = 0;
 
-    // Qwen3.5 GDN checkpoint & replay buffers
-    Tensor q35_gdn_state_ckpt_;
-    Tensor q35_gdn_conv_ckpt_;
-    Tensor q35_linear_inputs_dev_;
-    std::vector<int> q35_saved_conv_heads_;
-    int q35_saved_len_ = 0;
+    // Qwen3.5 per-stage GDN checkpoint, replay, and cross-stage aux tap buffers
+    Qwen35HybridBackend* q35_head_target_ = nullptr;
+    Qwen35HybridBackend* q35_draft_target_ = nullptr;
+    std::vector<std::unique_ptr<Q35StageState>> q35_stages_;
+    uint8_t* q35_anchor_embed_host_ = nullptr;
+    bool q35_mask_embeds_cached_ = false;
     size_t q35_state_floats_ = 0;
     size_t q35_conv_floats_ = 0;
 

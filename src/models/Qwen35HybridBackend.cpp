@@ -488,6 +488,8 @@ Qwen35HybridBackend::~Qwen35HybridBackend() {
     for (auto& bg : batchDecodeGraphs_) bg.reset();
     defaultSession_.reset();
     buf_.decode_graph_workspace.reset();
+    pp_transport_.reset();
+    pp_peers_.clear();
     ReleaseHostResources();
 }
 
@@ -540,6 +542,8 @@ void Qwen35HybridBackend::Session::InvalidateDecodeGraph() {
 }
 
 Qwen35HybridBackend::Session::~Session() {
+    // Release follower stage sessions first so peer queues drain before head teardown.
+    peer_sessions_.clear();
     // Covers asynchronous forward/reset as well as partially allocated sessions.
     // Context must outlive the Session, including when construction fails.
     InvalidateDecodeGraph();
@@ -646,7 +650,43 @@ Qwen35HybridBackend::CreateSessionImpl(
     session->cacheBytes_ = actualCacheBytes;
     session->hostReservationBytes_ =
         (decoderPlan_->hasRecurrentLayers || useHostKv) ? reservation.hostBytes : 0;
+    if (is_pipeline_head()) {
+        session->peer_sessions_.reserve(pp_peers_.size());
+        for (auto& peer : pp_peers_) {
+            session->peer_sessions_.push_back(
+                peer.backend->CreateSessionImpl(*peer.ctx, quantizedKv, boundedSnapshots, maxSnapshots));
+        }
+    }
     return session;
+}
+
+size_t Qwen35HybridBackend::EstimateStageSessionDeviceBytes(int maxSeqLen) const {
+    if (!decoderPlan_ || maxSeqLen <= 0) return 0;
+    size_t total = 0;
+    const size_t recBytes = static_cast<size_t>(linear_kv_heads_) *
+        static_cast<size_t>(linear_head_dim_) *
+        static_cast<size_t>(cfg_.linear_value_head_dim) * sizeof(float);
+    const size_t convBytes = static_cast<size_t>(std::max(0, linear_conv_kernel_dim_ - 1)) *
+        static_cast<size_t>(linear_conv_channels_) * sizeof(float);
+    for (const auto& plan : decoderPlan_->layers) {
+        if (plan.kind == LayerKind::DeltaNet) {
+            total = aila::memory::checked_memory_sum(total, recBytes);
+            total = aila::memory::checked_memory_sum(total, convBytes);
+        } else {
+            const bool legacyLinear = plan.kind == LayerKind::LegacyLinearAttention;
+            if (!legacyLinear && kv_offload_enabled_ && !legacyQuantizedKv_) continue;
+            const int keyHeads = legacyLinear ? linear_q_heads_ : full_kv_heads_;
+            const int valueHeads = legacyLinear ? linear_kv_heads_ : full_kv_heads_;
+            const int keyDim = legacyLinear ? linear_head_dim_ : full_head_dim_;
+            const int valueDim = legacyLinear ? cfg_.linear_value_head_dim : full_head_dim_;
+            const size_t elemBytes = legacyQuantizedKv_ ? 1u : sizeof(bf16);
+            const size_t kBytes = static_cast<size_t>(keyHeads) * static_cast<size_t>(maxSeqLen) * static_cast<size_t>(keyDim) * elemBytes;
+            const size_t vBytes = static_cast<size_t>(valueHeads) * static_cast<size_t>(maxSeqLen) * static_cast<size_t>(valueDim) * elemBytes;
+            total = aila::memory::checked_memory_sum(total, kBytes);
+            total = aila::memory::checked_memory_sum(total, vBytes);
+        }
+    }
+    return total;
 }
 
 std::unique_ptr<Qwen35HybridBackend::Session>
@@ -760,7 +800,7 @@ bool Qwen35HybridBackend::apply_lora(
             ++skipped;
             continue;
         }
-        if (layer_idx < 0 || layer_idx >= num_layers || layers_[layer_idx].is_linear) {
+        if (layer_idx < 0 || layer_idx >= num_layers || !owns_layer(layer_idx) || layers_[layer_idx].is_linear) {
             ++skipped;
             continue;
         }
@@ -820,13 +860,27 @@ bool Qwen35HybridBackend::apply_lora(
         ++applied;
     }
 
-    for (int i = 0; i < num_layers; ++i) {
+    for (int i = stage_layer_begin(); i < stage_layer_end(); ++i) {
         if (!qkv_attachments[i].empty()) {
             layers_[i].qkv_proj.SetLora(std::move(qkv_attachments[i]));
         }
     }
 
-    if (applied <= 0) {
+    int total_applied = applied;
+    if (is_pipeline_head()) {
+        for (auto& peer : pp_peers_) {
+            std::string peer_err;
+            if (peer.backend->apply_lora(*peer.ctx, adapter, &peer_err)) {
+                ++total_applied;
+            } else if (!peer_err.empty() &&
+                       peer_err.find("had no applicable full-attention adapters") == std::string::npos) {
+                if (error_message) *error_message = peer_err;
+                return false;
+            }
+        }
+    }
+
+    if (total_applied <= 0) {
         if (error_message) {
             *error_message = "Qwen3.5 Hybrid LoRA had no applicable full-attention adapters";
         }
@@ -894,6 +948,8 @@ bool Qwen35HybridBackend::load(Context& ctx,
     for (auto& bg : batchDecodeGraphs_) bg.reset();
     defaultSession_.reset();
     buf_.decode_graph_workspace.reset();
+    pp_transport_.reset();
+    pp_peers_.clear();
     ReleaseHostResources();
     decoderPlan_.reset();
     sessionOwner_.reset();
@@ -909,6 +965,119 @@ bool Qwen35HybridBackend::load(Context& ctx,
     spec_ = spec;
     cfg_ = spec.qwen35_text;
     legacyQuantizedKv_ = policy_.kv_quant;
+
+    // Pipeline Parallelism (PP) discovery on the head stage (stage_id == 0, default config).
+    std::vector<int> pp_device_indices;
+    std::vector<int> pp_layer_splits;
+    if (!stage_cfg_.is_pipeline()) {
+        const std::string pp_devs_raw = aila::env::read_string("AILA_PP_DEVICES", "");
+        if (!pp_devs_raw.empty()) {
+            size_t pos = 0;
+            while (pos < pp_devs_raw.size()) {
+                size_t comma = pp_devs_raw.find(',', pos);
+                std::string tok = pp_devs_raw.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.erase(tok.begin());
+                while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.pop_back();
+                if (!tok.empty()) {
+                    try {
+                        pp_device_indices.push_back(std::stoi(tok));
+                    } catch (const std::exception&) {
+                        if (error_message) *error_message = "Invalid GPU index in AILA_PP_DEVICES: " + tok;
+                        return false;
+                    }
+                }
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+            if (pp_device_indices.size() >= 2) {
+                const auto all_gpus = Context::enumerate_gpu_devices(/*discrete_only=*/false);
+                const auto all_profiles = Context::to_profiles(all_gpus);
+                const auto topo = aila::multigpu::ValidatePpTopology(
+                    pp_device_indices,
+                    all_profiles,
+                    aila::env::read_flag("AILA_ALLOW_UNSUPPORTED_GPU", false),
+                    aila::env::read_flag("AILA_ALLOW_IGPU", false),
+                    aila::env::read_flag("AILA_ALLOW_VIRTUAL_PP", false));
+                if (!topo.ok) {
+                    if (error_message) *error_message = topo.error;
+                    return false;
+                }
+                for (const auto& w : topo.warnings) {
+                    AILA_LOG_WARN("[Qwen3.5 PP] %s", w.c_str());
+                }
+                const int stages = static_cast<int>(pp_device_indices.size());
+                const std::string pp_split_raw = aila::env::read_string("AILA_PP_SPLIT", "");
+                if (!pp_split_raw.empty()) {
+                    size_t spos = 0;
+                    while (spos < pp_split_raw.size()) {
+                        size_t comma = pp_split_raw.find(',', spos);
+                        std::string tok = pp_split_raw.substr(spos, comma == std::string::npos ? std::string::npos : comma - spos);
+                        while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.erase(tok.begin());
+                        while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.pop_back();
+                        if (!tok.empty()) {
+                            try {
+                                pp_layer_splits.push_back(std::stoi(tok));
+                            } catch (const std::exception&) {
+                                if (error_message) *error_message = "Invalid layer count in AILA_PP_SPLIT: " + tok;
+                                return false;
+                            }
+                        }
+                        if (comma == std::string::npos) break;
+                        spos = comma + 1;
+                    }
+                }
+                if (static_cast<int>(pp_layer_splits.size()) != stages) {
+                    std::vector<uint64_t> stage_vram(static_cast<size_t>(stages), 0);
+                    for (int s = 0; s < stages; ++s) {
+                        const int d = pp_device_indices[static_cast<size_t>(s)];
+                        if (d >= 0 && static_cast<size_t>(d) < all_profiles.size()) {
+                            stage_vram[static_cast<size_t>(s)] = all_profiles[static_cast<size_t>(d)].vram_bytes;
+                        }
+                    }
+                    const bool auto_dflash2 = !aila::env::read_string("AILA_DFLASH2_MODEL", "").empty();
+                    pp_layer_splits = aila::multigpu::ComputeVramWeightedPpSplit(
+                        cfg_.num_hidden_layers, stage_vram, auto_dflash2);
+                    std::string split_str;
+                    for (size_t s = 0; s < pp_layer_splits.size(); ++s) {
+                        if (s > 0) split_str += ", ";
+                        split_str += std::to_string(pp_layer_splits[s]);
+                    }
+                    AILA_LOG_INFO("[Qwen3.5 PP] Auto layer split (spec_tail=%s): [%s]",
+                                  auto_dflash2 ? "DFlash2" : "none", split_str.c_str());
+                }
+                int sum_layers = 0;
+                for (int n : pp_layer_splits) {
+                    if (n <= 0) {
+                        if (error_message) *error_message = "AILA_PP_SPLIT entries must be positive";
+                        return false;
+                    }
+                    sum_layers += n;
+                }
+                if (sum_layers != cfg_.num_hidden_layers) {
+                    if (error_message) {
+                        *error_message = "AILA_PP_SPLIT sum (" + std::to_string(sum_layers) +
+                                         ") does not match num_hidden_layers (" +
+                                         std::to_string(cfg_.num_hidden_layers) + ")";
+                    }
+                    return false;
+                }
+                int share_count_0 = 0;
+                for (int d : pp_device_indices) {
+                    if (d == pp_device_indices[0]) ++share_count_0;
+                }
+                stage_cfg_.stage_id = 0;
+                stage_cfg_.stage_count = stages;
+                stage_cfg_.layer_begin = 0;
+                stage_cfg_.layer_end = pp_layer_splits[0];
+                stage_cfg_.vram_share_divisor = std::max(1, share_count_0);
+                AILA_LOG_INFO("[Qwen3.5 PP] Head Stage 0/%d configured: layers=[%d,%d) dev=%d vram_divisor=%d",
+                              stages, stage_cfg_.layer_begin, stage_cfg_.layer_end,
+                              pp_device_indices[0], stage_cfg_.vram_share_divisor);
+            }
+        }
+    }
+    const int stage_l_begin = stage_layer_begin();
+    const int stage_l_end = stage_layer_end();
 
     hidden_size_ = cfg_.hidden_size;
     ff_dim_ = cfg_.intermediate_size;
@@ -1153,29 +1322,31 @@ bool Qwen35HybridBackend::load(Context& ctx,
 
     const std::string embed_name = "model.language_model.embed_tokens.weight";
     const bool large_hybrid_model = (hidden_size_ >= 4096 || cfg_.num_hidden_layers >= 48);
-    bool want_host_embed = large_hybrid_model;
-    aila::env::read_flag_if_present("AILA_Q35_HOST_EMBED", &want_host_embed);
-    if (want_host_embed && weights.has_host(embed_name)) {
-        const HostTensorView host_view = weights.host_view(embed_name);
-        if (host_view.valid() && host_view.dtype == DT_BF16 &&
-            host_view.shape.size() == 2 && host_view.shape[1] == hidden_size_) {
-            embed_host_ = host_view;
-            embed_weight_ = nullptr;
-            if (weights.has(embed_name)) {
-                weights.erase(embed_name);
+    if (stage_cfg_.is_first_stage()) {
+        bool want_host_embed = large_hybrid_model;
+        aila::env::read_flag_if_present("AILA_Q35_HOST_EMBED", &want_host_embed);
+        if (want_host_embed && weights.has_host(embed_name)) {
+            const HostTensorView host_view = weights.host_view(embed_name);
+            if (host_view.valid() && host_view.dtype == DT_BF16 &&
+                host_view.shape.size() == 2 && host_view.shape[1] == hidden_size_) {
+                embed_host_ = host_view;
+                embed_weight_ = nullptr;
+                if (weights.has(embed_name)) {
+                    weights.erase(embed_name);
+                }
+                AILA_LOG_INFO("[Qwen3.5] embed_tokens kept on host mmap (%.1f MB VRAM saved)",
+                              static_cast<double>(host_view.bytes) / (1024.0 * 1024.0));
             }
-            AILA_LOG_INFO("[Qwen3.5] embed_tokens kept on host mmap (%.1f MB VRAM saved)",
-                          static_cast<double>(host_view.bytes) / (1024.0 * 1024.0));
         }
-    }
-    if (!embed_host_.valid()) {
-        embed_weight_ = &ensure_weight(embed_name);
+        if (!embed_host_.valid()) {
+            embed_weight_ = &ensure_weight(embed_name);
+        }
     }
 
     layers_.clear();
     fused_weights_.clear();
     layers_.resize(cfg_.num_hidden_layers);
-    fused_weights_.reserve(static_cast<size_t>(cfg_.num_hidden_layers) * 6 + 1);
+    fused_weights_.reserve(static_cast<size_t>(std::max(1, stage_l_end - stage_l_begin)) * 6 + 1);
 
     const bool q35_prefill_xmx = is_nf4_
         ? policy_.q35_prefill_xmx.value_or(false)
@@ -1186,14 +1357,6 @@ bool Qwen35HybridBackend::load(Context& ctx,
 
     for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
         auto& layer = layers_[i];
-        std::string prefix = "model.language_model.layers." + std::to_string(i) + ".";
-        std::vector<std::string> weights_to_erase;
-        std::vector<std::string> bnb_aux_to_erase;
-
-        // Qwen3.5 RMSNorm uses (1 + weight) instead of direct weight multiply.
-        layer.input_ln_weight = plus_one_norm_weight(prefix + "input_layernorm.weight");
-        layer.post_attn_ln_weight = plus_one_norm_weight(prefix + "post_attention_layernorm.weight");
-
         bool is_linear = true;
         if (i < static_cast<int>(cfg_.layer_types.size())) {
             is_linear = (cfg_.layer_types[(size_t)i] == "linear_attention");
@@ -1201,6 +1364,16 @@ bool Qwen35HybridBackend::load(Context& ctx,
             is_linear = ((i + 1) % 4 != 0);
         }
         layer.is_linear = is_linear;
+        if (i < stage_l_begin || i >= stage_l_end) {
+            continue;
+        }
+        std::string prefix = "model.language_model.layers." + std::to_string(i) + ".";
+        std::vector<std::string> weights_to_erase;
+        std::vector<std::string> bnb_aux_to_erase;
+
+        // Qwen3.5 RMSNorm uses (1 + weight) instead of direct weight multiply.
+        layer.input_ln_weight = plus_one_norm_weight(prefix + "input_layernorm.weight");
+        layer.post_attn_ln_weight = plus_one_norm_weight(prefix + "post_attention_layernorm.weight");
 
         if (is_nf4_) {
             if (is_linear) {
@@ -1431,6 +1604,7 @@ bool Qwen35HybridBackend::load(Context& ctx,
                       static_cast<double>(compact_absmax_saved_bytes) / (1024.0 * 1024.0));
     }
 
+    if (stage_cfg_.is_last_stage()) {
     final_norm_weight_ = plus_one_norm_weight("model.language_model.norm.weight");
 
     bool lm_head_loaded = false;
@@ -1572,6 +1746,9 @@ bool Qwen35HybridBackend::load(Context& ctx,
                       hidden_size_, cfg_.vocab_size, true);
         AILA_LOG_INFO("[Qwen3.5] lm_head loaded (standalone, dequantized from NF4)");
     }
+    } else {
+        final_norm_weight_ = nullptr;
+    }
 
     ctx.synchronize();
 
@@ -1581,7 +1758,9 @@ bool Qwen35HybridBackend::load(Context& ctx,
     incr_prefill_total_cap_ = 0;
     clear_embedding_overrides();
     ensure_runtime_buffers(ctx, 1);
-    buf_.logits = Tensor::allocate(ctx, {1, (int64_t)cfg_.vocab_size});
+    if (stage_cfg_.is_last_stage() || stage_cfg_.is_first_stage()) {
+        buf_.logits = Tensor::allocate(ctx, {1, (int64_t)cfg_.vocab_size});
+    }
     buf_.decode_scores = Tensor::allocate(
         ctx, {(int64_t)max_attn_heads_, (int64_t)max_seq_len_},
         aila::DType::f32);
@@ -1665,18 +1844,34 @@ bool Qwen35HybridBackend::load(Context& ctx,
         if (aila::env::read_flag_if_present("AILA_Q35_KV_OFFLOAD", &explicit_kv_offload)) {
             kv_offload_enabled_ = explicit_kv_offload;
         } else {
-            const auto gpu_res = aila::memory::qwen35_session_memory(cfg_, max_seq_len_, 0, false);
-            const auto offload_res = aila::memory::qwen35_session_memory(cfg_, max_seq_len_, 0, true);
-            const size_t full_kv_bytes = gpu_res.deviceBytes > offload_res.deviceBytes
-                ? (gpu_res.deviceBytes - offload_res.deviceBytes) : 0;
+            size_t gpu_session_bytes = 0;
+            size_t full_kv_bytes = 0;
+            if (stage_cfg_.is_pipeline()) {
+                gpu_session_bytes = EstimateStageSessionDeviceBytes(max_seq_len_);
+                full_kv_bytes = full_layer_indices_.size() * size_t(2) *
+                    static_cast<size_t>(full_kv_heads_) *
+                    static_cast<size_t>(max_seq_len_) *
+                    static_cast<size_t>(full_head_dim_) * sizeof(bf16);
+            } else {
+                const auto gpu_res = aila::memory::qwen35_session_memory(cfg_, max_seq_len_, 0, false);
+                const auto offload_res = aila::memory::qwen35_session_memory(cfg_, max_seq_len_, 0, true);
+                gpu_session_bytes = gpu_res.deviceBytes;
+                full_kv_bytes = gpu_res.deviceBytes > offload_res.deviceBytes
+                    ? (gpu_res.deviceBytes - offload_res.deviceBytes) : 0;
+            }
             const size_t stage_bytes = size_t(2) * size_t(2) * static_cast<size_t>(full_kv_heads_) *
                 static_cast<size_t>(max_seq_len_) * static_cast<size_t>(full_head_dim_) * sizeof(bf16);
             size_t avail_vram = 0;
-            const auto dxgi = aila::QueryDxgiLocalVram();
-            if (dxgi.valid) {
-                avail_vram = static_cast<size_t>(dxgi.availableBytes);
+            if (!stage_cfg_.is_pipeline()) {
+                const auto dxgi = aila::QueryDxgiLocalVram();
+                if (dxgi.valid) {
+                    avail_vram = static_cast<size_t>(dxgi.availableBytes);
+                }
             }
             size_t sycl_total = ctx.queue().get_device().get_info<sycl::info::device::global_mem_size>();
+            if (stage_cfg_.vram_share_divisor > 1) {
+                sycl_total /= static_cast<size_t>(stage_cfg_.vram_share_divisor);
+            }
             if (ctx.device_allocation_limit() > 0) {
                 sycl_total = std::min(sycl_total, ctx.device_allocation_limit());
             }
@@ -1685,11 +1880,16 @@ bool Qwen35HybridBackend::load(Context& ctx,
             if (avail_vram == 0 || (sycl_avail > 0 && sycl_avail < avail_vram)) {
                 avail_vram = sycl_avail;
             }
-            const size_t reserve_mb = static_cast<size_t>(
+            size_t reserve_mb = static_cast<size_t>(
                 std::max(0, aila::env::read_int("AILA_Q35_VRAM_RESERVE_MB", 1400)));
+            if (stage_cfg_.is_pipeline() && stage_cfg_.is_last_stage() &&
+                !aila::env::read_string("AILA_DFLASH2_MODEL", "").empty()) {
+                // Leave headroom on the tail stage for the DFlash2 draft model & KV ring.
+                reserve_mb += (hidden_size_ >= 4096) ? 1600u : 600u;
+            }
             const size_t runtime_scratch_est = large_hybrid_model ? (320ULL << 20) : (128ULL << 20);
             const size_t needed_for_gpu_kv =
-                gpu_res.deviceBytes + runtime_scratch_est + (reserve_mb << 20);
+                gpu_session_bytes + runtime_scratch_est + (reserve_mb << 20);
             if (full_kv_bytes > stage_bytes && needed_for_gpu_kv > avail_vram) {
                 kv_offload_enabled_ = true;
             }
@@ -1734,6 +1934,124 @@ bool Qwen35HybridBackend::load(Context& ctx,
     }
     lm_head_.set_enable_bf16_gemv(policy_.bf16_gemv);
     sessionOwner_ = std::make_shared<const SessionOwner>();
+
+    // If this is the pipeline head, initialize follower stages (1..S-1) and InterGpuTransport.
+    if (stage_cfg_.stage_id == 0 && pp_device_indices.size() >= 2) {
+        auto gpus = Context::enumerate_gpu_devices(/*discrete_only=*/false);
+        if (gpus.empty()) {
+            if (error_message) *error_message = "Qwen3.5 PP: no Level Zero GPU devices found";
+            return false;
+        }
+        std::vector<sycl::device> stage_devs;
+        stage_devs.reserve(pp_device_indices.size());
+        for (int dev_idx : pp_device_indices) {
+            if (dev_idx < 0 || dev_idx >= static_cast<int>(gpus.size())) {
+                if (error_message) {
+                    *error_message = "Qwen3.5 PP: requested device index " + std::to_string(dev_idx) +
+                                     " out of range (detected " + std::to_string(gpus.size()) + " GPU(s))";
+                }
+                return false;
+            }
+            stage_devs.push_back(gpus[static_cast<size_t>(dev_idx)].device);
+        }
+
+        const sycl::context stage0_sycl_ctx = ctx.queue().get_context();
+        const auto stage0_ctx_devs = stage0_sycl_ctx.get_devices();
+        std::vector<sycl::device> peer_devs(stage_devs.begin() + 1, stage_devs.end());
+        auto peer_sycl_ctxs = Context::build_stage_sycl_contexts(peer_devs);
+
+        pp_peers_.clear();
+        pp_peers_.reserve(pp_device_indices.size() - 1);
+        int cursor = pp_layer_splits[0];
+        for (size_t s = 1; s < pp_device_indices.size(); ++s) {
+            PeerStage peer;
+            peer.device_index = pp_device_indices[s];
+            const sycl::device& target_dev = stage_devs[s];
+#ifdef _WIN32
+            constexpr bool kDefaultSharedCtx = false;
+#else
+            constexpr bool kDefaultSharedCtx = true;
+#endif
+            const bool allow_shared_ctx = aila::env::read_flag("AILA_PP_SHARED_CTX", kDefaultSharedCtx);
+            const bool in_stage0_ctx = allow_shared_ctx &&
+                std::find(stage0_ctx_devs.begin(), stage0_ctx_devs.end(), target_dev) != stage0_ctx_devs.end();
+            const sycl::context& target_sycl_ctx =
+                in_stage0_ctx ? stage0_sycl_ctx : peer_sycl_ctxs[s - 1];
+            peer.ctx = std::make_unique<Context>(target_sycl_ctx, target_dev);
+            peer.weights.borrow_host_index_from(weights, peer.ctx.get());
+            peer.backend = std::make_unique<Qwen35HybridBackend>();
+            peer.worker = std::make_unique<StageWorker>();
+
+            if (has_explicit_policy_) {
+                peer.backend->policy_ = policy_;
+                peer.backend->has_explicit_policy_ = true;
+            }
+            int share_div = 0;
+            for (size_t k = 0; k < pp_device_indices.size(); ++k) {
+                if (pp_device_indices[k] == pp_device_indices[s]) ++share_div;
+            }
+            PipelineStageConfig pcfg{};
+            pcfg.stage_id = static_cast<int>(s);
+            pcfg.stage_count = static_cast<int>(pp_device_indices.size());
+            pcfg.layer_begin = cursor;
+            pcfg.layer_end = cursor + pp_layer_splits[s];
+            pcfg.vram_share_divisor = std::max(1, share_div);
+            cursor += pp_layer_splits[s];
+            peer.backend->SetPipelineStageConfig(pcfg);
+
+            AILA_LOG_INFO("[Qwen3.5 PP] Loading follower Stage %d/%d: layers=[%d,%d) dev=%d (%s) vram_divisor=%d",
+                          pcfg.stage_id, pcfg.stage_count, pcfg.layer_begin, pcfg.layer_end,
+                          peer.device_index, gpus[static_cast<size_t>(peer.device_index)].name.c_str(),
+                          pcfg.vram_share_divisor);
+            if (!peer.backend->load(*peer.ctx, peer.weights, spec, max_seq_len, error_message)) {
+                pp_peers_.clear();
+                return false;
+            }
+            pp_peers_.push_back(std::move(peer));
+        }
+        if (!pp_peers_.empty() && embed_host_.valid()) {
+            // Share Stage 0's locked host embedding table read-only with the tail stage
+            // so tail-mounted DFlash2 drafter reuses it at zero extra RAM/VRAM.
+            pp_peers_.back().backend->SetSharedEmbedHost(embed_host_);
+        }
+
+        std::vector<Context*> all_ctxs;
+        all_ctxs.reserve(1 + pp_peers_.size());
+        all_ctxs.push_back(&ctx);
+        for (auto& p : pp_peers_) all_ctxs.push_back(p.ctx.get());
+        pp_transport_ = aila::multigpu::CreateHostPinnedTransport(all_ctxs, 256ull * 1024ull);
+        AILA_LOG_INFO("[Qwen3.5 PP] Pipeline ready: stages=%zu transport=%s boundary0_shared_ctx=%d",
+                      1 + pp_peers_.size(), pp_transport_->Name(),
+                      pp_transport_->UsesSharedContext(0) ? 1 : 0);
+        bool distinct_pp_devs = true;
+        for (size_t i = 0; i < pp_device_indices.size(); ++i) {
+            for (size_t j = i + 1; j < pp_device_indices.size(); ++j) {
+                if (pp_device_indices[i] == pp_device_indices[j]) distinct_pp_devs = false;
+            }
+        }
+        if (distinct_pp_devs && !aila::env::read_flag("AILA_SKIP_PCIE_PROBE", false)) {
+            std::vector<aila::multigpu::PcieBandwidthSample> samples;
+            samples.reserve(1 + pp_peers_.size());
+            auto record_stage = [&](int dev_idx, Context& stage_ctx) {
+                const auto& g = gpus[static_cast<size_t>(dev_idx)];
+                const auto bw = stage_ctx.measure_host_bandwidth_gbps();
+                AILA_LOG_INFO("[Qwen3.5 PP] PCIe probe GPU[%d] '%s' %s (%s) VRAM=%s H2D=%.2f GB/s D2H=%.2f GB/s",
+                              dev_idx, g.name.c_str(),
+                              aila::multigpu::FormatPciId(g.vendor_id, g.device_id).c_str(),
+                              aila::multigpu::GpuArchName(g.arch),
+                              aila::multigpu::FormatGiB(g.global_mem_bytes).c_str(),
+                              bw.first, bw.second);
+                samples.push_back({dev_idx, g.name, bw.first, bw.second});
+            };
+            record_stage(pp_device_indices[0], ctx);
+            for (auto& peer : pp_peers_) {
+                record_stage(peer.device_index, *peer.ctx);
+            }
+            for (const auto& w : aila::multigpu::EvaluatePcieAsymmetry(samples, "pp")) {
+                AILA_LOG_WARN("[Qwen3.5 PP] %s", w.c_str());
+            }
+        }
+    }
     return true;
 }
 
@@ -1767,9 +2085,17 @@ void Qwen35HybridBackend::SetExecutionPolicy(const aila::ExecutionPolicy& policy
     if (defaultSession_) {
         defaultSession_->InvalidateDecodeGraph();
     }
+    if (is_pipeline_head()) {
+        for (auto& peer : pp_peers_) {
+            peer.backend->SetExecutionPolicy(policy);
+        }
+    }
 }
 
 bool Qwen35HybridBackend::CanUseDecodeGraph(const Session& session) const {
+    if (is_pipeline_stage()) {
+        return false;
+    }
     if (!policy_.q35_decode_graph || policy_.q35_profile_decode ||
         policy_.q35_debug_layer_stats || policy_.q35_debug_layer_detail >= 0 ||
         policy_.q35_debug_linear_compare || policy_.q35_force_host_grouped_linear) {
@@ -2275,17 +2601,21 @@ bool Qwen35HybridBackend::EnsureDecodeGraph(Context& ctx, Session& session) {
 
 void Qwen35HybridBackend::BuildDecoderPlan() {
     auto plan = std::make_unique<DecoderPlan>();
-    plan->initialNormWeight = layers_.front().input_ln_weight;
-    plan->layers.reserve(layers_.size());
-    for (size_t i = 0; i < layers_.size(); ++i) {
-        const auto kind = !layers_[i].is_linear ? LayerKind::FullAttention
+    const int begin = stage_layer_begin();
+    const int end = stage_layer_end();
+    plan->initialNormWeight = (begin < end) ? layers_[static_cast<size_t>(begin)].input_ln_weight : nullptr;
+    plan->layers.reserve(static_cast<size_t>(std::max(0, end - begin)));
+    for (int i = begin; i < end; ++i) {
+        const auto kind = !layers_[static_cast<size_t>(i)].is_linear ? LayerKind::FullAttention
             : use_delta_linear_ ? LayerKind::DeltaNet : LayerKind::LegacyLinearAttention;
         plan->hasRecurrentLayers |= kind == LayerKind::DeltaNet;
-        Tensor* postMlpNorm = i + 1 < layers_.size()
-            ? layers_[i + 1].input_ln_weight : final_norm_weight_;
+        Tensor* postMlpNorm = (i + 1 < end)
+            ? layers_[static_cast<size_t>(i + 1)].input_ln_weight
+            : (stage_cfg_.is_last_stage() ? final_norm_weight_ : nullptr);
         // Projection addresses remain stable after loading; bind the existing
         // cross-layer residual + norm fusion rather than splitting its kernels.
-        plan->layers.push_back({&layers_[i], postMlpNorm, static_cast<int>(i), kind});
+        // Keep plan.cacheIndex as the global layer index so DFlash2 tap matching stays exact.
+        plan->layers.push_back({&layers_[static_cast<size_t>(i)], postMlpNorm, i, kind});
     }
     decoderPlan_ = std::move(plan);
 }
@@ -2350,6 +2680,14 @@ void Qwen35HybridBackend::SetMropePositions(Context& ctx,
     session.mropePosW_ = std::move(newW);
     session.mropePromptLength_ = static_cast<int>(pos_t.size());
     session.mropeTextPositionDelta_ = text_pos_delta;
+    if (is_pipeline_head()) {
+        for (size_t p = 0; p < pp_peers_.size() && p < session.peer_sessions_.size(); ++p) {
+            if (session.peer_sessions_[p]) {
+                pp_peers_[p].backend->SetMropePositions(
+                    *pp_peers_[p].ctx, *session.peer_sessions_[p], pos_t, pos_h, pos_w, text_pos_delta);
+            }
+        }
+    }
 }
 
 void Qwen35HybridBackend::ClearMropePositions(Session& session) {
@@ -2363,6 +2701,13 @@ void Qwen35HybridBackend::ClearMropePositions(Session& session) {
     session.mropePromptLength_ = 0;
     session.mropeTextPositionDelta_ = 0;
     session.graphNeedsSyclSync_ = true;
+    if (is_pipeline_head()) {
+        for (size_t p = 0; p < pp_peers_.size() && p < session.peer_sessions_.size(); ++p) {
+            if (session.peer_sessions_[p]) {
+                pp_peers_[p].backend->ClearMropePositions(*session.peer_sessions_[p]);
+            }
+        }
+    }
 }
 
 void Qwen35HybridBackend::TrimVisionStateToLength(
@@ -2400,6 +2745,14 @@ void Qwen35HybridBackend::TrimVisionStateToLength(
         session.mropePromptLength_ = newLength;
     }
     session.mropeTextPositionDelta_ = newTextPosDelta;
+    if (is_pipeline_head()) {
+        for (size_t p = 0; p < pp_peers_.size() && p < session.peer_sessions_.size(); ++p) {
+            if (session.peer_sessions_[p]) {
+                pp_peers_[p].backend->TrimVisionStateToLength(
+                    *session.peer_sessions_[p], newLength, newTextPosDelta);
+            }
+        }
+    }
 }
 
 void Qwen35HybridBackend::set_embedding_overrides(
@@ -2942,6 +3295,7 @@ void Qwen35HybridBackend::ExecuteLayer(
 }
 
 bool Qwen35HybridBackend::SupportsDecodeBatch() const noexcept {
+    if (is_pipeline_stage()) return false;
     return aila::models::HybridDecodeBatchExecutor::Supported(*this);
 }
 
@@ -3531,40 +3885,244 @@ Tensor& Qwen35HybridBackend::ForwardDecodeBatch(
         *this, ctx, sessions, tokenIdsDevice, ProjectionPolicy{*this, linear_scratch_}, useHost);
 }
 
+void Qwen35HybridBackend::EnsureStageHiddenCapacity(Context& ctx, int count) {
+    ensure_runtime_buffers(ctx, std::max(1, count));
+}
+
+Tensor& Qwen35HybridBackend::ForwardFollowerStage(
+    Context& ctx, Session& session, int count, bool lastTokenOnly,
+    const ForwardOptions& options) {
+    return ForwardImpl(ctx, session, nullptr, count, lastTokenOnly, options, /*run_pp_relay=*/false);
+}
+
+Tensor& Qwen35HybridBackend::ForwardPrefillPipelined(
+    Context& ctx, Session& session,
+    const int* tokenIdsDevice, int count,
+    const ForwardOptions& options, int micro_chunk) {
+    if (session.peer_sessions_.size() != pp_peers_.size()) {
+        throw std::runtime_error("Qwen3.5 PP: peer session count mismatch");
+    }
+    const int num_chunks = (count + micro_chunk - 1) / micro_chunk;
+    const int base_start_pos = session.currentLength_;
+    ensure_runtime_buffers(ctx, micro_chunk);
+    for (size_t p = 0; p < pp_peers_.size(); ++p) {
+        pp_peers_[p].backend->EnsureStageHiddenCapacity(*pp_peers_[p].ctx, micro_chunk);
+    }
+
+    pp_transport_->ResetAbort();
+    const bool pp_prof = aila::env::read_flag("AILA_PP_PROFILE", false);
+    const auto pp_t0 = std::chrono::steady_clock::now();
+    auto pp_ms = [&]() -> double {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pp_t0).count();
+    };
+
+    auto make_chunk_opts = [&](int chunk_idx, int offset, int chunk_len, bool is_head) {
+        ForwardOptions co = options;
+        const bool is_final_chunk = (chunk_idx == num_chunks - 1);
+        const int tail_after_chunk = count - (offset + chunk_len);
+        co.host_token_ids = (is_head && options.host_token_ids) ? (options.host_token_ids + offset) : nullptr;
+        co.next_prefill_tokens = (is_head && is_final_chunk) ? options.next_prefill_tokens : nullptr;
+        co.next_prefill_count = (is_head && is_final_chunk) ? options.next_prefill_count : 0;
+        co.need_logits = is_final_chunk && options.need_logits;
+        co.prefill_remaining = (options.prefill_remaining >= 0)
+            ? (options.prefill_remaining + tail_after_chunk)
+            : (is_final_chunk ? options.prefill_remaining : tail_after_chunk);
+        co.defer_decode_trim = is_final_chunk ? options.defer_decode_trim : true;
+        co.snapshot_policy = is_final_chunk ? options.snapshot_policy : SnapshotPolicy::None;
+        co.checkpoint_after = 0;
+        co.capture_snapshot = false;
+        return co;
+    };
+
+    auto slice_dflash2_capture = [&](const DFlash2CaptureHook& base, int offset, int chunk_len) -> DFlash2CaptureHook {
+        DFlash2CaptureHook out{};
+        if (!base.aux_hidden_concat_dev || !base.capture_layer_indices || base.capture_layer_indices->empty()) {
+            return out;
+        }
+        const int total_cap_off = std::max(0, base.aux_row_offset);
+        const int cap_abs_begin = std::max(offset, total_cap_off);
+        const int chunk_end = offset + chunk_len;
+        if (cap_abs_begin >= chunk_end) {
+            return out;
+        }
+        const int dst_row_base = cap_abs_begin - total_cap_off;
+        if (dst_row_base >= base.aux_max_rows) {
+            return out;
+        }
+        const size_t row_stride = base.capture_layer_indices->size() * static_cast<size_t>(hidden_size_);
+        out.capture_layer_indices = base.capture_layer_indices;
+        out.aux_hidden_concat_dev = base.aux_hidden_concat_dev + static_cast<size_t>(dst_row_base) * row_stride;
+        out.aux_max_rows = base.aux_max_rows - dst_row_base;
+        out.aux_row_offset = cap_abs_begin - offset;
+        out.linear_inputs_dev = nullptr;
+        out.linear_inputs_stride = 0;
+        out.linear_layer_offset = base.linear_layer_offset;
+        return out;
+    };
+
+    const DFlash2CaptureHook head_saved_df2 = dflash2_capture_;
+    std::vector<DFlash2CaptureHook> peer_saved_df2(pp_peers_.size());
+    for (size_t p = 0; p < pp_peers_.size(); ++p) {
+        peer_saved_df2[p] = pp_peers_[p].backend->dflash2_capture_;
+    }
+    struct RestoreDf2Guard {
+        Qwen35HybridBackend* head;
+        DFlash2CaptureHook head_cap;
+        std::vector<DFlash2CaptureHook>* peer_caps;
+        ~RestoreDf2Guard() {
+            head->dflash2_capture_ = head_cap;
+            for (size_t p = 0; p < head->pp_peers_.size() && p < peer_caps->size(); ++p) {
+                head->pp_peers_[p].backend->dflash2_capture_ = (*peer_caps)[p];
+            }
+        }
+    } restore_df2_guard{this, head_saved_df2, &peer_saved_df2};
+
+    for (size_t p = 0; p < pp_peers_.size(); ++p) {
+        auto& peer = pp_peers_[p];
+        auto* peer_sess = session.peer_sessions_[p].get();
+        const DFlash2CaptureHook saved_p_df2 = peer_saved_df2[p];
+        peer.worker->Submit([&, p, peer_sess, saved_p_df2]() {
+            auto& st = pp_peers_[p];
+            try {
+                for (int c = 0; c < num_chunks; ++c) {
+                    const int offset = c * micro_chunk;
+                    const int chunk_len = std::min(micro_chunk, count - offset);
+                    const uint32_t slot = static_cast<uint32_t>(c & 1);
+                    const size_t h_bytes = StageHiddenBytes(chunk_len);
+                    const double tr0 = pp_prof ? pp_ms() : 0.0;
+                    const auto meta = pp_transport_->Recv(
+                        static_cast<int>(p), slot, *st.ctx,
+                        st.backend->StageHiddenData(), h_bytes, nullptr, 0);
+                    const double tf0 = pp_prof ? pp_ms() : 0.0;
+                    ForwardOptions popts = make_chunk_opts(c, offset, chunk_len, false);
+                    st.backend->dflash2_capture_ = slice_dflash2_capture(saved_p_df2, offset, chunk_len);
+                    (void)st.backend->ForwardFollowerStage(*st.ctx, *peer_sess, chunk_len, true, popts);
+                    if (pp_prof) {
+                        st.ctx->synchronize();
+                        const double tf1 = pp_ms();
+                        AILA_LOG_INFO("[Q35 PP-Prof] Stage%zu chunk=%d/%d len=%d recv=[%.1f->%.1f]ms fwd=[%.1f->%.1f]ms (dur=%.1fms)",
+                                      p + 1, c, num_chunks, chunk_len, tr0, tf0, tf0, tf1, tf1 - tf0);
+                    }
+                    if (p + 1 < pp_peers_.size()) {
+                        pp_transport_->Send(
+                            static_cast<int>(p + 1), slot, *st.ctx,
+                            st.backend->StageHiddenData(), h_bytes, nullptr, 0, meta);
+                    }
+                }
+            } catch (...) {
+                pp_transport_->Abort("Qwen35 ForwardPrefillPipelined error");
+                throw;
+            }
+        });
+    }
+
+    std::exception_ptr first_error;
+    try {
+        for (int c = 0; c < num_chunks; ++c) {
+            const int offset = c * micro_chunk;
+            const int chunk_len = std::min(micro_chunk, count - offset);
+            const uint32_t slot = static_cast<uint32_t>(c & 1);
+            const size_t h_bytes = StageHiddenBytes(chunk_len);
+            const double ts0 = pp_prof ? pp_ms() : 0.0;
+            ForwardOptions c0_opts = make_chunk_opts(c, offset, chunk_len, true);
+            const int* dev_ids_c = tokenIdsDevice ? (tokenIdsDevice + offset) : nullptr;
+            dflash2_capture_ = slice_dflash2_capture(head_saved_df2, offset, chunk_len);
+            (void)ForwardImpl(ctx, session, dev_ids_c, chunk_len, true, c0_opts, /*run_pp_relay=*/false);
+            const double tsend0 = pp_prof ? pp_ms() : 0.0;
+
+            aila::multigpu::TransferMeta meta{};
+            meta.rows = chunk_len;
+            meta.start_pos = base_start_pos + offset;
+            meta.hidden_bytes = h_bytes;
+            meta.sequence_id = static_cast<uint64_t>(base_start_pos + offset);
+            pp_transport_->Send(0, slot, ctx, buf_.hidden.data(), h_bytes, nullptr, 0, meta);
+            if (pp_prof) {
+                const double tsend1 = pp_ms();
+                AILA_LOG_INFO("[Q35 PP-Prof] Stage0 chunk=%d/%d len=%d fwd_submit=[%.1f->%.1f]ms send_sync=[%.1f->%.1f]ms (total=%.1fms)",
+                              c, num_chunks, chunk_len, ts0, tsend0, tsend0, tsend1, tsend1 - ts0);
+            }
+        }
+    } catch (...) {
+        first_error = std::current_exception();
+        pp_transport_->Abort("Qwen35 ForwardPrefillPipelined error");
+    }
+
+    for (auto& peer : pp_peers_) {
+        std::exception_ptr perr = peer.worker->Wait();
+        if (!first_error && perr) first_error = perr;
+    }
+    if (first_error) {
+        pp_transport_->ResetAbort();
+        std::rethrow_exception(first_error);
+    }
+
+    if (options.need_logits) {
+        auto& tail = pp_peers_.back();
+        if (options.keep_logits_on_tail_stage) {
+            lastTokenLogits_ = Tensor::view(
+                *tail.ctx, tail.backend->lastTokenLogits_.data(),
+                {1, static_cast<int64_t>(cfg_.vocab_size)},
+                tail.backend->lastTokenLogits_.dtype());
+        } else {
+            if (!buf_.logits.valid() || buf_.logits.shape(0) < 1) {
+                buf_.logits = Tensor::allocate(ctx, {1, static_cast<int64_t>(cfg_.vocab_size)}, aila::DType::bf16);
+            }
+            const size_t logit_bytes = static_cast<size_t>(cfg_.vocab_size) * sizeof(bf16);
+            pp_transport_->CopyDeviceToDevice(
+                *tail.ctx, tail.backend->lastTokenLogits_.data(),
+                ctx, buf_.logits.data(), logit_bytes);
+            lastTokenLogits_ = Tensor::view(
+                ctx, buf_.logits.data(),
+                {1, static_cast<int64_t>(cfg_.vocab_size)}, buf_.logits.dtype());
+        }
+        return lastTokenLogits_;
+    }
+    return unusedLogits_;
+}
+
 Tensor& Qwen35HybridBackend::forward(Context& ctx, const int* token_ids_device, int seq_len) {
-    return ForwardImpl(ctx, DefaultSession(ctx), token_ids_device, seq_len, false);
+    ForwardOptions opts;
+    return ForwardImpl(ctx, DefaultSession(ctx), token_ids_device, seq_len, false, opts);
 }
 
 Tensor& Qwen35HybridBackend::Forward(
     Context& ctx, Session& session, const int* token_ids_device, int seq_len,
     const int* host_token_ids) {
-    return ForwardImpl(ctx, session, token_ids_device, seq_len, true, host_token_ids,
-                       SnapshotPolicy::ReusablePrefix, false);
+    ForwardOptions opts;
+    opts.host_token_ids = host_token_ids;
+    opts.snapshot_policy = SnapshotPolicy::ReusablePrefix;
+    opts.capture_snapshot = false;
+    return ForwardImpl(ctx, session, token_ids_device, seq_len, true, opts);
 }
 
 Tensor& Qwen35HybridBackend::Forward(
     Context& ctx, Session& session, const int* token_ids_device, int seq_len,
     const ForwardOptions& options) {
-    return ForwardImpl(ctx, session, token_ids_device, seq_len, true, options.host_token_ids,
-                       options.snapshot_policy, options.capture_snapshot);
+    return ForwardImpl(ctx, session, token_ids_device, seq_len, true, options);
 }
 
 Tensor& Qwen35HybridBackend::ForwardLegacyLogits(
     Context& ctx, Session& session, const int* token_ids_device, int seq_len) {
-    return ForwardImpl(ctx, session, token_ids_device, seq_len, false, nullptr,
-                       SnapshotPolicy::ReusablePrefix, false);
+    ForwardOptions opts;
+    opts.snapshot_policy = SnapshotPolicy::ReusablePrefix;
+    opts.need_logits = true;
+    opts.capture_snapshot = false;
+    return ForwardImpl(ctx, session, token_ids_device, seq_len, false, opts);
 }
 
 Tensor& Qwen35HybridBackend::ForwardImpl(
     Context& ctx, Session& session, const int* token_ids_device, int seq_len, bool lastTokenOnly,
-    const int* host_token_ids, SnapshotPolicy snapshotPolicy, bool forceSnapshot) {
+    const ForwardOptions& options, bool run_pp_relay) {
+    const int* host_token_ids = options.host_token_ids;
+    const SnapshotPolicy snapshotPolicy = options.snapshot_policy;
+    const bool forceSnapshot = options.capture_snapshot;
     ctx.clear_precomputed_argmax();
     ValidateSession(session);
     if (&ctx != context_) {
         throw std::invalid_argument(
             "Qwen35HybridBackend::Forward: context does not match the loaded model");
     }
-    if (seq_len <= 0 || !token_ids_device) {
+    if (seq_len <= 0 || (stage_cfg_.is_first_stage() && !token_ids_device)) {
         throw std::invalid_argument(
             "Qwen35HybridBackend::Forward: token IDs must be non-null and count positive");
     }
@@ -3574,22 +4132,59 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
     }
     const int cached_len = start_pos + seq_len;
 
-    // On 27B-class models (host-offloaded embed or host KV offload), cap single
-    // ForwardImpl prefill slices at 256 tokens (unless explicitly overridden via
-    // AILA_Q35_PREFILL_CHUNK) so runtime + score + GDN scratch stays within 16 GB
-    // physical VRAM and avoids WDDM host-memory eviction cliffs.
-    if ((kv_offload_enabled_ || embed_host_.valid()) && seq_len > 256 &&
+    // PP double-buffered micro-chunk prefill pipelining on the head stage.
+    if (run_pp_relay && is_pipeline_head() && lastTokenOnly && !options.capture_snapshot) {
+        int micro_chunk = aila::env::read_int_raw("AILA_PP_PREFILL_MICRO_CHUNK", -1);
+        if (micro_chunk < 0) {
+            micro_chunk = (hidden_size_ >= 4096) ? 256 : 512;
+        }
+        if (micro_chunk > 0 && seq_len > micro_chunk) {
+            return ForwardPrefillPipelined(ctx, session, token_ids_device, seq_len, options, micro_chunk);
+        }
+    }
+
+    // On single-GPU 27B-class models (host-offloaded embed or host KV offload), cap
+    // ForwardImpl prefill slices at 256 tokens (unless overridden via AILA_Q35_PREFILL_CHUNK)
+    // so runtime + score + GDN scratch stays within 16 GB physical VRAM.
+    if (!is_pipeline_stage() && (kv_offload_enabled_ || embed_host_.valid()) && seq_len > 256 &&
         (lastTokenOnly || seq_len > 16)) {
         const int max_slice = std::max(16, aila::env::read_int("AILA_Q35_PREFILL_CHUNK", 256));
         if (seq_len > max_slice) {
+            const DFlash2CaptureHook saved_df2 = dflash2_capture_;
+            struct Df2RestoreGuard {
+                DFlash2CaptureHook& dst;
+                DFlash2CaptureHook saved;
+                ~Df2RestoreGuard() { dst = saved; }
+            } df2_guard{dflash2_capture_, saved_df2};
             Tensor* result = nullptr;
             for (int off = 0; off < seq_len; off += max_slice) {
                 const int step = std::min(max_slice, seq_len - off);
                 const bool is_last_slice = (off + step == seq_len);
-                result = &ForwardImpl(ctx, session, token_ids_device + off, step, lastTokenOnly,
-                                      host_token_ids ? (host_token_ids + off) : nullptr,
-                                      is_last_slice ? snapshotPolicy : SnapshotPolicy::ReusablePrefix,
-                                      is_last_slice ? forceSnapshot : false);
+                if (saved_df2.aux_hidden_concat_dev && saved_df2.capture_layer_indices &&
+                    !saved_df2.capture_layer_indices->empty()) {
+                    const int total_cap_off = std::max(0, saved_df2.aux_row_offset);
+                    const int cap_abs_begin = std::max(off, total_cap_off);
+                    const int chunk_end = off + step;
+                    if (cap_abs_begin >= chunk_end) {
+                        dflash2_capture_.aux_hidden_concat_dev = nullptr;
+                    } else {
+                        const int dst_row_base = cap_abs_begin - total_cap_off;
+                        if (dst_row_base >= saved_df2.aux_max_rows) {
+                            dflash2_capture_.aux_hidden_concat_dev = nullptr;
+                        } else {
+                            const size_t row_stride = saved_df2.capture_layer_indices->size() * static_cast<size_t>(hidden_size_);
+                            dflash2_capture_.aux_hidden_concat_dev = saved_df2.aux_hidden_concat_dev + static_cast<size_t>(dst_row_base) * row_stride;
+                            dflash2_capture_.aux_max_rows = saved_df2.aux_max_rows - dst_row_base;
+                            dflash2_capture_.aux_row_offset = cap_abs_begin - off;
+                        }
+                    }
+                }
+                ForwardOptions slice_opts = options;
+                slice_opts.host_token_ids = host_token_ids ? (host_token_ids + off) : nullptr;
+                slice_opts.need_logits = is_last_slice ? options.need_logits : false;
+                slice_opts.snapshot_policy = is_last_slice ? snapshotPolicy : SnapshotPolicy::ReusablePrefix;
+                slice_opts.capture_snapshot = is_last_slice ? forceSnapshot : false;
+                result = &ForwardImpl(ctx, session, token_ids_device + off, step, lastTokenOnly, slice_opts, run_pp_relay);
             }
             return *result;
         }
@@ -3827,11 +4422,13 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
     }
 
     time_stage(ProfileStage::EmbedNorm, [&] {
-        EmbedTokens(ctx, token_ids_device, seq_len, buf_.hidden, host_token_ids);
-        if (!session.embeddingOverridePositions_.empty() && session.embeddingOverrideHiddenSize_ == hidden_size_) {
-            ApplyContiguousEmbeddingOverrides(
-                ctx, session.embeddingOverridePositions_, session.embeddingOverrideValues_,
-                start_pos, seq_len, hidden_size_, static_cast<bf16*>(buf_.hidden.data()));
+        if (stage_cfg_.is_first_stage()) {
+            EmbedTokens(ctx, token_ids_device, seq_len, buf_.hidden, host_token_ids);
+            if (!session.embeddingOverridePositions_.empty() && session.embeddingOverrideHiddenSize_ == hidden_size_) {
+                ApplyContiguousEmbeddingOverrides(
+                    ctx, session.embeddingOverridePositions_, session.embeddingOverrideValues_,
+                    start_pos, seq_len, hidden_size_, static_cast<bf16*>(buf_.hidden.data()));
+            }
         }
         ops::rms_norm(ctx, buf_.hidden, *decoderPlan_->initialNormWeight, cfg_.rms_norm_eps,
                       buf_.normed, seq_len, hidden_size_);
@@ -3925,27 +4522,31 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
     }
 
     int output_rows = 1;
-    time_stage(ProfileStage::LmHead, [&] {
-        if (seq_len > 1) {
-            if (start_pos > 0 && (seq_len <= 16 || dflash2_capture_.linear_inputs_dev != nullptr)) {
-                output_rows = seq_len;
-                if (!buf_.logits.valid() || buf_.logits.shape(0) < seq_len) {
-                    if (buf_.logits.valid()) ctx.synchronize();
-                    buf_.logits = Tensor::allocate(ctx, {seq_len, (int64_t)cfg_.vocab_size});
+    if (options.need_logits && stage_cfg_.is_last_stage()) {
+        last_output_rows_ = output_rows;
+        time_stage(ProfileStage::LmHead, [&] {
+            if (seq_len > 1) {
+                if (start_pos > 0 && (seq_len <= 16 || dflash2_capture_.linear_inputs_dev != nullptr)) {
+                    output_rows = seq_len;
+                    last_output_rows_ = output_rows;
+                    if (!buf_.logits.valid() || buf_.logits.shape(0) < seq_len) {
+                        if (buf_.logits.valid()) ctx.synchronize();
+                        buf_.logits = Tensor::allocate(ctx, {seq_len, (int64_t)cfg_.vocab_size});
+                    }
+                    ForwardLmHead(ctx, buf_.normed, buf_.logits, seq_len);
+                } else {
+                    bf16* last_token_ptr = static_cast<bf16*>(buf_.normed.data()) + (seq_len - 1) * hidden_size_;
+                    Tensor last_hidden = Tensor::view(ctx, last_token_ptr, {1, (int64_t)hidden_size_});
+                    ForwardLmHead(ctx, last_hidden, buf_.logits, 1);
                 }
-                ForwardLmHead(ctx, buf_.normed, buf_.logits, seq_len);
             } else {
-                bf16* last_token_ptr = static_cast<bf16*>(buf_.normed.data()) + (seq_len - 1) * hidden_size_;
-                Tensor last_hidden = Tensor::view(ctx, last_token_ptr, {1, (int64_t)hidden_size_});
-                ForwardLmHead(ctx, last_hidden, buf_.logits, 1);
+                if (!buf_.logits.valid() || buf_.logits.shape(0) < 1) {
+                    buf_.logits = Tensor::allocate(ctx, {1, (int64_t)cfg_.vocab_size});
+                }
+                ForwardLmHead(ctx, buf_.normed, buf_.logits, 1);
             }
-        } else {
-            if (!buf_.logits.valid() || buf_.logits.shape(0) < 1) {
-                buf_.logits = Tensor::allocate(ctx, {1, (int64_t)cfg_.vocab_size});
-            }
-            ForwardLmHead(ctx, buf_.normed, buf_.logits, 1);
-        }
-    });
+        });
+    }
     // Wait for the final layer's KV writeback after queuing lm_head so the
     // copy overlaps with lm_head execution instead of introducing a GPU bubble.
     if (kv_offload_enabled_) {
@@ -4031,14 +4632,84 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
         CaptureSnapshot(ctx, session, cached_len, seq_len, forceSnapshot);
     }
     session.currentLength_ = cached_len;
-    if (lastTokenOnly) {
-        auto* last = static_cast<bf16*>(buf_.logits.data()) +
-            static_cast<size_t>(output_rows - 1) * static_cast<size_t>(cfg_.vocab_size);
-        lastTokenLogits_ = Tensor::view(
-            ctx, last, {1, static_cast<int64_t>(cfg_.vocab_size)}, buf_.logits.dtype());
-        return lastTokenLogits_;
+
+    // Pipeline Parallelism Head relay: transfer hidden [seq_len, H] across follower stages.
+    if (run_pp_relay && is_pipeline_head()) {
+        if (session.peer_sessions_.size() != pp_peers_.size()) {
+            throw std::runtime_error("Qwen3.5 PP: peer session count mismatch");
+        }
+        Context* cur_ctx = &ctx;
+        void* cur_hidden = buf_.hidden.data();
+        const size_t h_bytes = StageHiddenBytes(seq_len);
+
+        for (size_t p = 0; p < pp_peers_.size(); ++p) {
+            auto& peer = pp_peers_[p];
+            auto& peer_sess = *session.peer_sessions_[p];
+            peer.backend->EnsureStageHiddenCapacity(*peer.ctx, seq_len);
+
+            aila::multigpu::TransferMeta meta{};
+            meta.rows = seq_len;
+            meta.start_pos = start_pos;
+            meta.hidden_bytes = h_bytes;
+            meta.sequence_id = static_cast<uint64_t>(start_pos);
+
+            pp_transport_->Send(static_cast<int>(p), 0u, *cur_ctx,
+                                cur_hidden, h_bytes, nullptr, 0, meta);
+            (void)pp_transport_->Recv(static_cast<int>(p), 0u, *peer.ctx,
+                                      peer.backend->StageHiddenData(), h_bytes, nullptr, 0);
+
+            ForwardOptions peer_opts = options;
+            peer_opts.host_token_ids = nullptr;
+            peer_opts.next_prefill_tokens = nullptr;
+            peer_opts.next_prefill_count = 0;
+            peer_opts.need_logits = options.need_logits && peer.backend->pipeline_stage_config().is_last_stage();
+
+            (void)peer.backend->ForwardFollowerStage(*peer.ctx, peer_sess, seq_len, lastTokenOnly, peer_opts);
+            cur_ctx = peer.ctx.get();
+            cur_hidden = peer.backend->StageHiddenData();
+        }
+
+        if (options.need_logits) {
+            auto& tail = pp_peers_.back();
+            const int logit_rows = lastTokenOnly ? 1 : std::min(seq_len, tail.backend->last_output_rows_);
+            const void* tail_src = lastTokenOnly
+                ? tail.backend->lastTokenLogits_.data()
+                : tail.backend->buf_.logits.data();
+            const auto tail_dt = lastTokenOnly
+                ? tail.backend->lastTokenLogits_.dtype()
+                : tail.backend->buf_.logits.dtype();
+            if (options.keep_logits_on_tail_stage) {
+                lastTokenLogits_ = Tensor::view(
+                    *tail.ctx, const_cast<void*>(tail_src),
+                    {logit_rows, static_cast<int64_t>(cfg_.vocab_size)}, tail_dt);
+            } else {
+                if (!buf_.logits.valid() || buf_.logits.shape(0) < logit_rows) {
+                    if (buf_.logits.valid()) ctx.synchronize();
+                    buf_.logits = Tensor::allocate(ctx, {logit_rows, static_cast<int64_t>(cfg_.vocab_size)}, aila::DType::bf16);
+                }
+                const size_t logit_bytes = static_cast<size_t>(logit_rows) * static_cast<size_t>(cfg_.vocab_size) * sizeof(bf16);
+                pp_transport_->CopyDeviceToDevice(
+                    *tail.ctx, tail_src, ctx, buf_.logits.data(), logit_bytes);
+                lastTokenLogits_ = Tensor::view(
+                    ctx, buf_.logits.data(),
+                    {logit_rows, static_cast<int64_t>(cfg_.vocab_size)}, buf_.logits.dtype());
+            }
+            return lastTokenLogits_;
+        }
+        return unusedLogits_;
     }
-    return buf_.logits;
+
+    if (options.need_logits && stage_cfg_.is_last_stage()) {
+        if (lastTokenOnly) {
+            auto* last = static_cast<bf16*>(buf_.logits.data()) +
+                static_cast<size_t>(output_rows - 1) * static_cast<size_t>(cfg_.vocab_size);
+            lastTokenLogits_ = Tensor::view(
+                ctx, last, {1, static_cast<int64_t>(cfg_.vocab_size)}, buf_.logits.dtype());
+            return lastTokenLogits_;
+        }
+        return buf_.logits;
+    }
+    return unusedLogits_;
 }
 
 void Qwen35HybridBackend::CaptureSnapshot(
@@ -4175,6 +4846,13 @@ void Qwen35HybridBackend::Reset(Session& session) {
     }
     session.graphNeedsSyclSync_ = true;
     session.currentLength_ = 0;
+    if (is_pipeline_head()) {
+        for (size_t p = 0; p < pp_peers_.size() && p < session.peer_sessions_.size(); ++p) {
+            if (session.peer_sessions_[p]) {
+                pp_peers_[p].backend->Reset(*session.peer_sessions_[p]);
+            }
+        }
+    }
 }
 
 int Qwen35HybridBackend::Truncate(Session& session, int newLength) {
@@ -4188,9 +4866,27 @@ int Qwen35HybridBackend::Truncate(Session& session, int newLength) {
         Reset(session);
         return 0;
     }
+    auto sync_peers_to = [&](int target) -> int {
+        if (!is_pipeline_head()) return target;
+        int minLen = target;
+        for (size_t p = 0; p < pp_peers_.size() && p < session.peer_sessions_.size(); ++p) {
+            if (session.peer_sessions_[p]) {
+                const int pr = pp_peers_[p].backend->Truncate(*session.peer_sessions_[p], target);
+                minLen = std::min(minLen, pr);
+            }
+        }
+        return minLen;
+    };
     if (!decoderPlan_->hasRecurrentLayers) {
         session.currentLength_ = newLength;
-        return newLength;
+        const int synced = sync_peers_to(newLength);
+        if (synced < newLength) {
+            session.currentLength_ = synced;
+            if (synced == 0) {
+                Reset(session);
+            }
+        }
+        return synced;
     }
 
     int bestCheckpoint = -1;
@@ -4238,6 +4934,22 @@ int Qwen35HybridBackend::Truncate(Session& session, int newLength) {
     for (auto it = session.snapshots_.begin(); it != session.snapshots_.end();) {
         if (it->first > bestCheckpoint) it = session.snapshots_.erase(it);
         else ++it;
+    }
+    if (is_pipeline_head()) {
+        int minLen = bestCheckpoint;
+        for (size_t p = 0; p < pp_peers_.size() && p < session.peer_sessions_.size(); ++p) {
+            if (session.peer_sessions_[p]) {
+                const int pr = pp_peers_[p].backend->Truncate(*session.peer_sessions_[p], bestCheckpoint);
+                minLen = std::min(minLen, pr);
+            }
+        }
+        if (minLen < bestCheckpoint) {
+            if (minLen == 0) {
+                Reset(session);
+                return 0;
+            }
+            return Truncate(session, minLen);
+        }
     }
     AILA_LOG_INFO(
         "[Qwen35HybridBackend] Restored Mamba recurrent state from checkpoint %d (requested truncate to %d)",

@@ -3,6 +3,7 @@
 #include "IModelBackend.hpp"
 #include "HybridLayerExecution.hpp"
 #include "../core/ExecutionPolicy.hpp"
+#include "../core/InterGpuTransport.hpp"
 #include "../core/Tensor.hpp"
 #include "../ops/GdnChunkOps.hpp"
 #include "../ops/Ops.hpp"
@@ -11,10 +12,16 @@
 #include "engine/Types.hpp"
 #include <aurex/graph.hpp>
 #include <aurex/memory.hpp>
+#include <algorithm>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #include <sycl/sycl.hpp>
@@ -128,7 +135,47 @@ public:
         const void* graphLogitsPtr_ = nullptr;
         std::shared_ptr<sycl::queue> kvCopyQueue_;
         uint64_t sessionInstanceId_ = 0;
+        // Follower stage sessions when this backend is a pipeline head (size == pp_peers_.size()).
+        std::vector<std::unique_ptr<Session>> peer_sessions_;
     };
+
+    struct PipelineStageConfig {
+        int stage_id = 0;
+        int stage_count = 1;
+        int layer_begin = 0;
+        int layer_end = -1; // -1 => cfg_.num_hidden_layers
+        int vram_share_divisor = 1; // >1 when multiple virtual stages share 1 physical GPU
+        bool is_first_stage() const noexcept { return stage_id == 0; }
+        bool is_last_stage() const noexcept { return stage_id + 1 >= stage_count; }
+        bool is_pipeline() const noexcept { return stage_count > 1; }
+    };
+
+    void SetPipelineStageConfig(const PipelineStageConfig& cfg) { stage_cfg_ = cfg; }
+    void SetSharedEmbedHost(const HostTensorView& view) noexcept { embed_host_ = view; }
+    const PipelineStageConfig& pipeline_stage_config() const noexcept { return stage_cfg_; }
+    bool is_pipeline_head() const noexcept { return !pp_peers_.empty(); }
+    bool is_pipeline_stage() const noexcept { return stage_cfg_.is_pipeline(); }
+    int pipeline_stage_count() const noexcept { return stage_cfg_.stage_count; }
+    int stage_layer_begin() const noexcept {
+        return std::clamp(stage_cfg_.layer_begin, 0, cfg_.num_hidden_layers);
+    }
+    int stage_layer_end() const noexcept {
+        return stage_cfg_.layer_end < 0
+            ? cfg_.num_hidden_layers
+            : std::clamp(stage_cfg_.layer_end, stage_layer_begin(), cfg_.num_hidden_layers);
+    }
+    bool owns_layer(int layer_idx) const noexcept {
+        return layer_idx >= stage_layer_begin() && layer_idx < stage_layer_end();
+    }
+    Context& PipelineTailContext() { return !pp_peers_.empty() ? *pp_peers_.back().ctx : *context_; }
+    size_t EstimateStageSessionDeviceBytes(int maxSeqLen) const;
+    void EnsureStageHiddenCapacity(Context& ctx, int count);
+    void* StageHiddenData() noexcept { return buf_.hidden.valid() ? buf_.hidden.data() : nullptr; }
+    size_t StageHiddenBytes(int count) const noexcept {
+        return static_cast<size_t>(std::max(0, count)) * static_cast<size_t>(hidden_size_) * sizeof(sycl::ext::oneapi::bfloat16);
+    }
+    Tensor& ForwardFollowerStage(Context& ctx, Session& session, int count, bool lastTokenOnly,
+                                 const ForwardOptions& options);
 
     Qwen35HybridBackend();
     ~Qwen35HybridBackend() override;
@@ -282,8 +329,10 @@ private:
         const std::vector<int>* capture_layer_indices = nullptr;
         bf16* aux_hidden_concat_dev = nullptr;
         int aux_max_rows = 0;
+        int aux_row_offset = 0;
         bf16* linear_inputs_dev = nullptr;
         int linear_inputs_stride = 0;
+        int linear_layer_offset = 0;
     };
     DFlash2CaptureHook dflash2_capture_{};
     using ExecutionPhase = aila::models::HybridExecutionPhase;
@@ -308,9 +357,12 @@ private:
     int lastBatchGraphArgmaxRows_ = 0;
     void ExecuteLayer(const LayerPlan& plan, const LayerExecution& execution);
     Tensor& ForwardImpl(Context& ctx, Session& session, const int* tokenIdsDevice,
-                        int count, bool lastTokenOnly, const int* hostTokenIds = nullptr,
-                        SnapshotPolicy snapshotPolicy = SnapshotPolicy::ReusablePrefix,
-                        bool forceSnapshot = false);
+                        int count, bool lastTokenOnly,
+                        const ForwardOptions& options = {},
+                        bool run_pp_relay = true);
+    Tensor& ForwardPrefillPipelined(Context& ctx, Session& session,
+                                    const int* tokenIdsDevice, int count,
+                                    const ForwardOptions& options, int micro_chunk);
     std::unique_ptr<Session> CreateSessionImpl(Context& ctx, bool quantizedKv,
                                               bool boundedSnapshots, std::size_t maxSnapshots);
     friend class InferenceEngine;
@@ -415,6 +467,84 @@ private:
     std::unique_ptr<const DecoderPlan> decoderPlan_;
     std::unique_ptr<ProfileState> profile_;
     Tensor lastTokenLogits_;
+    Tensor unusedLogits_; // Invalid output for forwards that only advance cached state.
+
+    // Pipeline Parallelism (PP) stage configuration & head-stage peer orchestration.
+    // Declaration order guarantees destruction: pp_transport_ -> pp_peers_ (worker -> backend -> weights -> ctx).
+    PipelineStageConfig stage_cfg_{};
+    struct StageWorker {
+        std::mutex mu;
+        std::condition_variable cv_work;
+        std::condition_variable cv_done;
+        std::function<void()> task;
+        std::exception_ptr error;
+        bool busy = false;
+        bool stop = false;
+        std::thread th;
+
+        StageWorker() : th([this] { RunLoop(); }) {}
+        StageWorker(const StageWorker&) = delete;
+        StageWorker& operator=(const StageWorker&) = delete;
+        ~StageWorker() {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                stop = true;
+            }
+            cv_work.notify_one();
+            if (th.joinable()) th.join();
+        }
+
+        void RunLoop() {
+            for (;;) {
+                std::function<void()> fn;
+                {
+                    std::unique_lock<std::mutex> lock(mu);
+                    cv_work.wait(lock, [this] { return stop || busy; });
+                    if (stop && !busy) return;
+                    fn = std::move(task);
+                }
+                std::exception_ptr caught;
+                try {
+                    if (fn) fn();
+                } catch (...) {
+                    caught = std::current_exception();
+                }
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    error = caught;
+                    busy = false;
+                }
+                cv_done.notify_one();
+            }
+        }
+
+        void Submit(std::function<void()> fn) {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                task = std::move(fn);
+                error = nullptr;
+                busy = true;
+            }
+            cv_work.notify_one();
+        }
+
+        std::exception_ptr Wait() {
+            std::unique_lock<std::mutex> lock(mu);
+            cv_done.wait(lock, [this] { return !busy; });
+            std::exception_ptr out = error;
+            error = nullptr;
+            return out;
+        }
+    };
+    struct PeerStage {
+        std::unique_ptr<Context> ctx;
+        ModelWeights weights;
+        std::unique_ptr<Qwen35HybridBackend> backend;
+        std::unique_ptr<StageWorker> worker;
+        int device_index = 0;
+    };
+    std::vector<PeerStage> pp_peers_;
+    std::unique_ptr<aila::multigpu::InterGpuTransport> pp_transport_;
     bool explicitSessionsCreated_ = false;
     bool legacyQuantizedKv_ = false;
     aila::ExecutionPolicy policy_{};
@@ -422,6 +552,7 @@ private:
 
     int max_seq_len_ = 0;
     int runtime_seq_capacity_ = 0;
+    int last_output_rows_ = 1;
     int prefill_scores_capacity_ = 0;
     int incr_prefill_seq_cap_ = 0;
     int incr_prefill_total_cap_ = 0;

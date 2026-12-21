@@ -1256,6 +1256,7 @@ private:
                             options.snapshot_policy = SnapshotPolicy::None;
                         }
                         options.capture_snapshot = forceSnapshot;
+                        options.need_logits = sampling != nullptr || captureLogits;
                         options.host_token_ids = tokenIds.data();
                         forwardedLogits = &ModelBackend().Forward(
                             context, *cache, slot.tokenIds.data_as<int>(),
@@ -1279,7 +1280,8 @@ private:
                     model->dflash2->CommitAuxCapture(context, *dflash2State, dflash2StartPos,
                                                      static_cast<int>(tokenIds.size()));
                     dflash2Valid = true;
-                    if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+                    if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend> ||
+                                  std::is_same_v<Backend, Qwen35HybridBackend>) {
                         if (cache->HasSnapshotAt(dflash2State->prefix_len)) {
                             model->dflash2->SaveSnapshot(context, *dflash2State);
                         }
@@ -2568,7 +2570,9 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
             auto updatedRes = aila::memory::qwen35_session_memory(
                 spec.qwen35_text, options.maxSequenceLength, options.maxRecurrentSnapshots,
                 q35.KvOffloadEnabled());
-            loaded->sessionReservationBytes = updatedRes.deviceBytes;
+            loaded->sessionReservationBytes = q35.is_pipeline_head()
+                ? q35.EstimateStageSessionDeviceBytes(options.maxSequenceLength)
+                : updatedRes.deviceBytes;
             loaded->sessionHostReservationBytes = updatedRes.hostBytes;
             loaded->q4eIdleOffloadEnabled =
                 aila::env::read_flag("AILA_Q4E_IDLE_SESSION_OFFLOAD", options.maxSequenceLength >= 4096);
@@ -2667,8 +2671,13 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
             const size_t dfSessionBytes = static_cast<size_t>(dfCfg.num_hidden_layers) * 2u *
                 static_cast<size_t>(dfKvCap) * static_cast<size_t>(dfCfg.num_key_value_heads) *
                 static_cast<size_t>(dfCfg.head_dim) * sizeof(sycl::ext::oneapi::bfloat16);
-            loaded->sessionReservationBytes = aila::memory::checked_memory_sum(
-                loaded->sessionReservationBytes, dfSessionBytes);
+            const bool draftOnTailStage =
+                (hybrid && static_cast<const Qwen35HybridBackend&>(*loaded->backend).is_pipeline_head()) ||
+                (qwen4exp && static_cast<const Qwen4ExpBnb4Backend&>(*loaded->backend).is_pipeline_head());
+            if (!draftOnTailStage) {
+                loaded->sessionReservationBytes = aila::memory::checked_memory_sum(
+                    loaded->sessionReservationBytes, dfSessionBytes);
+            }
             AILA_LOG_INFO("[DFlash2] Server drafter ready from %s (quant=%s, codebooks_on_host=%d, block_size=%d, session_kv=%.1fMB)",
                           dflash2Dir.c_str(), aila::DFlash2QuantModeName(dfOpts.quant_mode),
                           dfOpts.codebooks_on_host ? 1 : 0, dfCfg.block_size,

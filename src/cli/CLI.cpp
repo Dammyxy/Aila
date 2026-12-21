@@ -279,7 +279,7 @@ Options:
   --dflash2-model <path>   Opt-in DFlash 2 speculative drafter directory (greedy & lossless sampling)
   --dflash2-gpu-codebooks  Keep DFlash 2 selector codebooks in VRAM instead of host RAM
   --dflash2-quant <mode>   DFlash 2 drafter weight precision: nf4/q2 (default, saves ~360-725MB VRAM), bf16, q1, q3
-  --pp-devices <ids>       Multi-GPU pipeline parallelism device list for Qwen4Exp (e.g. 0,1)
+  --pp-devices <ids>       Multi-GPU pipeline parallelism device list for Qwen4Exp / Qwen3.5 Hybrid (e.g. 0,1)
   --pp-split <layers>      Optional per-stage layer split for --pp-devices (e.g. 20,20; default: auto 4-layer aligned)
   --pp-prefill-micro-chunk <N>  Prefill micro-chunk size for PP double-buffered pipelining (default: auto, 0 = off)
   -h, --help               Show this help message

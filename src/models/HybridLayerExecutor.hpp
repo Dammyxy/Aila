@@ -131,10 +131,12 @@ struct HybridLayerExecutor {
                                                   seq_len);
                             return;
                         }
+                        const int lin_slot = i - model.dflash2_capture_.linear_layer_offset;
                         if (model.dflash2_capture_.linear_inputs_dev &&
+                            lin_slot >= 0 &&
                             seq_len <= model.dflash2_capture_.linear_inputs_stride) {
                             bf16* dst_lin = model.dflash2_capture_.linear_inputs_dev +
-                                static_cast<size_t>(i) *
+                                static_cast<size_t>(lin_slot) *
                                 static_cast<size_t>(model.dflash2_capture_.linear_inputs_stride) *
                                 static_cast<size_t>(model.linear_all_dim_);
                             ctx.queue().memcpy(
@@ -415,19 +417,28 @@ struct HybridLayerExecutor {
         }
 
         time_stage(ProfileStage::PostMlpNorm, [&] {
-            ops::fused_add_rms_norm(ctx, buf.hidden, buf.up, *plan.postMlpNormWeight,
-                                    model.cfg_.rms_norm_eps, buf.normed, seq_len, model.hidden_size_);
+            if (plan.postMlpNormWeight) {
+                ops::fused_add_rms_norm(ctx, buf.hidden, buf.up, *plan.postMlpNormWeight,
+                                        model.cfg_.rms_norm_eps, buf.normed, seq_len, model.hidden_size_);
+            } else {
+                ops::residual_add(ctx, buf.hidden, buf.up, seq_len * model.hidden_size_);
+            }
         });
         if (model.dflash2_capture_.aux_hidden_concat_dev &&
             model.dflash2_capture_.capture_layer_indices &&
-            seq_len <= model.dflash2_capture_.aux_max_rows) {
+            model.dflash2_capture_.aux_row_offset >= 0 &&
+            model.dflash2_capture_.aux_row_offset < seq_len &&
+            (seq_len - model.dflash2_capture_.aux_row_offset) <= model.dflash2_capture_.aux_max_rows) {
+            const int cap_off = model.dflash2_capture_.aux_row_offset;
+            const int cap_rows = seq_len - cap_off;
             const auto& caps = *model.dflash2_capture_.capture_layer_indices;
             for (int tap_idx = 0; tap_idx < static_cast<int>(caps.size()); ++tap_idx) {
                 if (caps[static_cast<size_t>(tap_idx)] == i + 1) {
                     ::ops::dflash2_scatter_tap_bf16(
-                        ctx, buf.hidden.template data_as<bf16>(),
+                        ctx,
+                        buf.hidden.template data_as<bf16>() + static_cast<size_t>(cap_off) * static_cast<size_t>(model.hidden_size_),
                         model.dflash2_capture_.aux_hidden_concat_dev,
-                        seq_len, model.hidden_size_,
+                        cap_rows, model.hidden_size_,
                         static_cast<int>(caps.size()), tap_idx);
                     break;
                 }
