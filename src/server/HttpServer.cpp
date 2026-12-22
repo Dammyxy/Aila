@@ -420,6 +420,7 @@ public:
         }
     }
     ~Service() {
+        StopPdReleaseThread();
         DefaultServerLog().SetObserver(nullptr);
         StopTelemetrySampling();
         StopMemorySampling();
@@ -568,6 +569,82 @@ public:
         const uint64_t seq = ++pdTransferSeq;
         return "aila_pd_" + std::to_string(static_cast<unsigned long>(GetCurrentProcessId())) +
                "_" + std::to_string(seq);
+    }
+
+    struct PdReleaseJob {
+        size_t workerIndex = 0;
+        std::shared_ptr<host::InferenceClient> client;
+        std::string key;
+    };
+
+    bool EnqueuePdRelease(size_t workerIndex,
+                          std::shared_ptr<host::InferenceClient> client,
+                          std::string key) noexcept {
+        if (!client || key.empty()) return false;
+        try {
+            std::lock_guard<std::mutex> lock(pdReleaseMutex);
+            if (pdReleaseStop) return false;
+            if (!pdReleaseThread.joinable()) {
+                pdReleaseThread = std::thread([this] { PdReleaseLoop(); });
+            }
+            pdReleaseQueue.push_back(PdReleaseJob{workerIndex, std::move(client), std::move(key)});
+            try {
+                ++pdPendingReleaseByWorker[workerIndex];
+            } catch (...) {
+                pdReleaseQueue.pop_back();
+                throw;
+            }
+        } catch (...) {
+            return false;
+        }
+        pdReleaseCv.notify_one();
+        return true;
+    }
+
+    void WaitForPendingPdRelease(size_t workerIndex, std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(pdReleaseMutex);
+        pdReleaseCv.wait_for(lock, timeout, [&] {
+            auto it = pdPendingReleaseByWorker.find(workerIndex);
+            return it == pdPendingReleaseByWorker.end() || it->second == 0;
+        });
+    }
+
+    void StopPdReleaseThread() noexcept {
+        {
+            std::lock_guard<std::mutex> lock(pdReleaseMutex);
+            pdReleaseStop = true;
+        }
+        pdReleaseCv.notify_all();
+        if (pdReleaseThread.joinable()) {
+            try { pdReleaseThread.join(); } catch (...) {}
+        }
+    }
+
+    void PdReleaseLoop() noexcept {
+        for (;;) {
+            PdReleaseJob job;
+            {
+                std::unique_lock<std::mutex> lock(pdReleaseMutex);
+                pdReleaseCv.wait(lock, [&] { return !pdReleaseQueue.empty() || pdReleaseStop; });
+                if (pdReleaseQueue.empty()) {
+                    if (pdReleaseStop) return;
+                    continue;
+                }
+                job = std::move(pdReleaseQueue.front());
+                pdReleaseQueue.pop_front();
+            }
+            try {
+                if (job.client) job.client->ReleaseTransfer(std::move(job.key), 5s);
+            } catch (...) {}
+            {
+                std::lock_guard<std::mutex> lock(pdReleaseMutex);
+                auto it = pdPendingReleaseByWorker.find(job.workerIndex);
+                if (it != pdPendingReleaseByWorker.end() && it->second > 0) {
+                    if (--it->second == 0) pdPendingReleaseByWorker.erase(it);
+                }
+            }
+            pdReleaseCv.notify_all();
+        }
     }
 
     std::shared_ptr<host::InferenceClient> WorkerClientAt(size_t workerIndex) const {
@@ -1045,6 +1122,15 @@ public:
         if (workerIndex < workers.size() && workers[workerIndex].activeSlots > 0) {
             --workers[workerIndex].activeSlots;
         }
+    }
+
+    size_t ActiveInferenceCount() const {
+        std::lock_guard<std::mutex> lock(mutex);
+        size_t count = 0;
+        for (const auto& entry : active) {
+            if (entry.second.run && entry.second.run->UsesInferenceSlot()) ++count;
+        }
+        return count;
     }
 
     bool HasUnlockedCachedSession(std::optional<size_t> workerIndex = std::nullopt) const {
@@ -1769,6 +1855,7 @@ public:
     }
 
     bool FinishShutdown() {
+        StopPdReleaseThread();
         DefaultServerLog().SetObserver(nullptr);
         StopTelemetrySampling();
         StopMemorySampling();
@@ -2691,6 +2778,12 @@ private:
     std::atomic<uint64_t> pdFallbackRequests{0};
     std::atomic<uint64_t> pdLastTransferBytes{0};
     std::atomic<uint64_t> pdLastTransferUs{0};
+    std::mutex pdReleaseMutex;
+    std::condition_variable pdReleaseCv;
+    std::deque<PdReleaseJob> pdReleaseQueue;
+    std::unordered_map<size_t, size_t> pdPendingReleaseByWorker;
+    std::thread pdReleaseThread;
+    bool pdReleaseStop = false;
     std::unordered_map<std::string, uint32_t> visionTokenCountCache;
     std::deque<std::string> visionTokenCountOrder;
     uint64_t prefixHits = 0, cachedPromptTokens = 0;
@@ -3441,11 +3534,21 @@ void RequestRun::Execute() noexcept {
                 Service::WorkerRole::Decode, prepared.promptIds, {});
             const size_t bestPrefillLcp = service->EstimateBestPrefixLcp(
                 Service::WorkerRole::Prefill, prepared.promptIds, {});
+            // A short prompt normally prefills locally on the Decode worker. Under
+            // concurrent load that local prefill (cold expert staging ~0.5 s) would
+            // interrupt active decode streams, so offload it to the Prefill worker
+            // when the Decode side already has another in-flight request and no
+            // Decode prefix cache to preserve.
+            const bool concurrentShortOffload =
+                prepared.promptIds.size() >= 2 &&
+                prepared.promptIds.size() < service->options.pdMinPrefillTokens &&
+                bestDecodeLcp == 0 &&
+                service->ActiveInferenceCount() > 1;
             const bool shouldOffloadToPrefill =
                 service->HasHealthyWorkersWithRole(Service::WorkerRole::Prefill) &&
-                aila::server::detail::ShouldOffloadToPdPrefill(
+                (aila::server::detail::ShouldOffloadToPdPrefill(
                     prepared.promptIds.size(), bestDecodeLcp, bestPrefillLcp,
-                    service->options.pdMinPrefillTokens);
+                    service->options.pdMinPrefillTokens) || concurrentShortOffload);
             if (!shouldOffloadToPrefill) {
                 service->RecordPdBypassed();
             } else {
@@ -3567,6 +3670,7 @@ void RequestRun::Execute() noexcept {
                             }
                         }
 
+                        service->WaitForPendingPdRelease(usedPrefillWorker, 5s);
                         const auto xferStartAt = Clock::now();
                         const std::string xferKey = service->NextPdTransferKey();
                         const auto expInfo = pSession->ExportState(xferKey, RemainingBudget());
@@ -3619,9 +3723,16 @@ void RequestRun::Execute() noexcept {
                                         "PD state import length mismatch on Decode worker");
                                 }
                                 const uint64_t xferBytes = exportedBytes;
-                                releaseExportedTransfer();
+                                const auto xferDoneAt = Clock::now();
                                 const auto xferUs = std::chrono::duration_cast<std::chrono::microseconds>(
-                                    Clock::now() - xferStartAt).count();
+                                    xferDoneAt - xferStartAt).count();
+                                if (service->EnqueuePdRelease(usedPrefillWorker, exportOwnerClient, exportedKey)) {
+                                    exportedKey.clear();
+                                    exportedBytes = 0;
+                                    exportOwnerClient.reset();
+                                } else {
+                                    releaseExportedTransfer();
+                                }
                                 const auto totalPdMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                     Clock::now() - pdStartAt).count();
                                 cachedPromptTokens = pdPrefix.size();
@@ -4938,6 +5049,28 @@ int RunHttpServer(const ServerOptions& options,
                     }
                     const size_t numWorkers = plannedWorkers.size();
                     loadedWorkers.resize(numWorkers);
+                    std::vector<std::optional<std::pair<int, int>>> workerCpuSlices(numWorkers);
+                    const bool multiGpuCpuPartitionCandidate =
+                        numWorkers > 1 && (options.IsPdMode() || !options.dpDeviceSelectors.empty());
+                    if (multiGpuCpuPartitionCandidate) {
+                        const bool cpuPartitionExplicit =
+                            options.env.find("AILA_Q4E_CPU_CORE_BASE") != options.env.end() ||
+                            options.env.find("AILA_Q4E_CPU_CORE_COUNT") != options.env.end() ||
+                            ReadProcessEnvUtf8("AILA_Q4E_CPU_CORE_BASE").has_value() ||
+                            ReadProcessEnvUtf8("AILA_Q4E_CPU_CORE_COUNT").has_value();
+                        if (!cpuPartitionExplicit) {
+                            const int physCores = QueryHostPhysicalCoreCount();
+                            if (physCores >= static_cast<int>(numWorkers) * 4) {
+                                for (size_t wi = 0; wi < numWorkers; ++wi) {
+                                    const int base = static_cast<int>((wi * static_cast<size_t>(physCores)) / numWorkers);
+                                    const int end = static_cast<int>(((wi + 1) * static_cast<size_t>(physCores)) / numWorkers);
+                                    if (end - base >= 4) {
+                                        workerCpuSlices[wi] = std::make_pair(base, end - base);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (numWorkers >= 2) {
                         uint64_t totalRamBytes = 0;
 #ifdef _WIN32
@@ -4979,6 +5112,23 @@ int RunHttpServer(const ServerOptions& options,
                                 wClientOpts.limits.maxOutstandingTokens,
                                 uint64_t(pw.maxSessions) * (options.contextTokens + negotiatedMaxGenerated));
                             wClientOpts.maxDecodeBatchSize = pw.maxDecodeBatchSize;
+                            if (workerCpuSlices[wi]) {
+                                wClientOpts.environmentOverrides.emplace_back(
+                                    "AILA_Q4E_CPU_CORE_BASE", std::to_string(workerCpuSlices[wi]->first));
+                                wClientOpts.environmentOverrides.emplace_back(
+                                    "AILA_Q4E_CPU_CORE_COUNT", std::to_string(workerCpuSlices[wi]->second));
+                            }
+                            if (options.IsPdMode() && pw.role == Service::WorkerRole::Prefill) {
+                                const int defaultPrewarmDecode = options.reuseSessions
+                                    ? std::min<int>(4, std::max<int>(1, static_cast<int>(pw.sessionCapacity)))
+                                    : 0;
+                                const int prewarmDecode = std::max(0, aila::env::read_int(
+                                    "AILA_PD_PREWARM_DECODE_SESSIONS", defaultPrewarmDecode));
+                                wClientOpts.environmentOverrides.emplace_back(
+                                    "AILA_PD_PREWARM_SHM_POOL", prewarmDecode > 0 ? "1" : "0");
+                                wClientOpts.environmentOverrides.emplace_back(
+                                    "AILA_PD_PREWARM_DECODE_SESSIONS", std::to_string(prewarmDecode));
+                            }
 
                             host::InferenceModelOptions wModelOpts;
                             wModelOpts.maxSequenceLength = options.contextTokens;
@@ -5036,7 +5186,8 @@ int RunHttpServer(const ServerOptions& options,
                             if (loadedTokenizer->vocab_size() <= 0 || static_cast<uint32_t>(loadedTokenizer->vocab_size()) > wModel->Info().vocabSize)
                                 throw std::runtime_error("Tokenizer vocabulary does not fit the loaded model");
                             if (options.IsPdMode() && options.reuseSessions) {
-                                const int prewarmDecode = std::max(0, aila::env::read_int("AILA_PD_PREWARM_DECODE_SESSIONS", 1));
+                                const int defaultPrewarmDecode = std::min<int>(4, std::max<int>(1, static_cast<int>(pw.sessionCapacity)));
+                                const int prewarmDecode = std::max(0, aila::env::read_int("AILA_PD_PREWARM_DECODE_SESSIONS", defaultPrewarmDecode));
                                 size_t prewarmCount = 0;
                                 if (pw.role == Service::WorkerRole::Decode) {
                                     prewarmCount = std::min<size_t>(static_cast<size_t>(prewarmDecode), pw.sessionCapacity);
