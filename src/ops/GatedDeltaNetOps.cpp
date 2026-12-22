@@ -524,6 +524,29 @@ void run_linear_delta_decode_gpu(
     const bf16* a_ptr,
     const bf16* b_ptr,
     bf16* out_ptr, bool defer_grouped_history) {
+    static const bool s_gdn_esimd = aila::env::read_flag("AILA_Q35_GDN_ESIMD", true);
+    const bool contiguous_linear_all =
+        (z_ptr == qkv_ptr + geom.qkv_dim) &&
+        (a_ptr == z_ptr + geom.z_dim) &&
+        (b_ptr == a_ptr + geom.v_heads);
+    if (s_gdn_esimd && contiguous_linear_all && !state.conv_head_dev &&
+        geom.head_k_dim == 128 && geom.head_v_dim == 128 &&
+        geom.kernel == 4 && geom.conv_rows == 3 &&
+        geom.q_heads > 0 && geom.v_heads > 0 && (geom.v_heads % geom.q_heads) == 0 &&
+        state.state && state.conv_state) {
+        const int conv_head = state.conv_head % geom.conv_rows;
+        aurex::gdn_decode_esimd_bf16(
+            ctx.aurex(), qkv_ptr,
+            weights.conv_weight, weights.norm_weight, weights.a_log, weights.dt_bias,
+            state.state, state.conv_state, out_ptr,
+            conv_head, nullptr, geom.q_heads, geom.v_heads, geom.eps, geom.scale,
+            geom.gate_act == GateActivation::Sigmoid,
+            /*commit_history=*/!defer_grouped_history,
+            /*state_in=*/nullptr);
+        state.device_state_dirty = true;
+        state.conv_head = (conv_head + 1) % geom.conv_rows;
+        return;
+    }
     if (geom.gate_act == GateActivation::Sigmoid) {
         run_linear_delta_decode_gpu_impl<GateActivation::Sigmoid>(
             ctx, geom, weights, state, qkv_ptr, z_ptr, a_ptr, b_ptr, out_ptr, defer_grouped_history);
@@ -998,6 +1021,48 @@ void run_linear_delta_prefill_gpu_batched(
     bf16* out_ptr,
     int seq_len, bool decode_order, bool force_prefetch, bool defer_grouped_history,
     const float* state_in_override) {
+    static const bool s_gdn_esimd = aila::env::read_flag("AILA_Q35_GDN_ESIMD", true);
+    if (s_gdn_esimd && seq_len >= 1 && seq_len <= 4 && !state.conv_head_dev &&
+        geom.head_k_dim == 128 && geom.head_v_dim == 128 &&
+        geom.kernel == 4 && geom.conv_rows == 3 &&
+        geom.q_heads > 0 && geom.v_heads > 0 && (geom.v_heads % geom.q_heads) == 0 &&
+        state.state && state.conv_state) {
+        const int conv_head = state.conv_head % geom.conv_rows;
+        const bool sig_gate = (geom.gate_act == GateActivation::Sigmoid);
+        const bool commit_hist = !defer_grouped_history;
+        if (seq_len == 1) {
+            aurex::gdn_decode_esimd_bf16(
+                ctx.aurex(), fused_ptr,
+                weights.conv_weight, weights.norm_weight, weights.a_log, weights.dt_bias,
+                state.state, state.conv_state, out_ptr,
+                conv_head, nullptr, geom.q_heads, geom.v_heads, geom.eps, geom.scale,
+                sig_gate, commit_hist, state_in_override);
+        } else if (seq_len == 2) {
+            aurex::gdn_decode_2step_esimd_bf16(
+                ctx.aurex(), fused_ptr,
+                weights.conv_weight, weights.norm_weight, weights.a_log, weights.dt_bias,
+                state.state, state.conv_state, out_ptr,
+                conv_head, nullptr, geom.q_heads, geom.v_heads, geom.eps, geom.scale,
+                sig_gate, commit_hist, state_in_override);
+        } else if (seq_len == 3) {
+            aurex::gdn_decode_3step_esimd_bf16(
+                ctx.aurex(), fused_ptr,
+                weights.conv_weight, weights.norm_weight, weights.a_log, weights.dt_bias,
+                state.state, state.conv_state, out_ptr,
+                conv_head, nullptr, geom.q_heads, geom.v_heads, geom.eps, geom.scale,
+                sig_gate, commit_hist, state_in_override);
+        } else {
+            aurex::gdn_decode_4step_esimd_bf16(
+                ctx.aurex(), fused_ptr,
+                weights.conv_weight, weights.norm_weight, weights.a_log, weights.dt_bias,
+                state.state, state.conv_state, out_ptr,
+                conv_head, nullptr, geom.q_heads, geom.v_heads, geom.eps, geom.scale,
+                sig_gate, commit_hist, state_in_override);
+        }
+        state.device_state_dirty = true;
+        state.conv_head = (conv_head + seq_len) % geom.conv_rows;
+        return;
+    }
     if (decode_order && seq_len >= 1 && seq_len <= 8) {
         if (state_in_override && state_in_override != state.state) {
             ctx.queue().memcpy(state.state, state_in_override,

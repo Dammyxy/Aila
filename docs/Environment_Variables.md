@@ -543,6 +543,10 @@ See [multi-gpu.md](multi-gpu.md) for deployment examples, mutual-exclusion rules
 | `AILA_Q35_PP_PINNED_LOAD` | bool | `1` (Windows PP) | Reuse 16 MiB of pinned host memory per stage for weight uploads and expand mapped NF4 scales on the host before upload. Set `0` for direct uploads and device-side metadata staging. |
 | `AILA_Q35_Q8_PAIRED_ROWS` | bool | `1` | Use paired work items for 7/8-row Qwen3.5 Q8 output projections on compatible Aurex builds. Set `0` for separate 4+3/4+4 passes. No second weight table is needed. |
 | `AILA_Q35_DFLASH2_CALIBRATE` | bool | `0` | Opt in to lighter predecessor scores (0.5× and 0.75× for the first two positions) in Qwen3.5 greedy generation with a non-causal 8-token BF16 DFlash2 draft. Acceptance depends on the prompt. Does not change target verification or sampling. |
+| `AILA_Q35_MTP_QUANT` | string | `nf4` | On-device quantization for the Qwen3.5/3.8 single-layer MTP checkpoint (`nf4`, `q8`, or `bf16`). `nf4` fuses `gate+up` into `gemv_nf4_gate_up_swiglu_bf16` and shrinks MTP weights from ~810 MB to ~215 MB. |
+| `AILA_Q35_DRAFT_LM_HEAD_NF4` | bool | `1` (PP) / `0` (single) | Build an auxiliary NF4 block64 `lm_head` (~644 MB) for speculative draft steps while keeping the target verifier on Q8 `lm_head` (bitwise lossless target output). |
+| `AILA_Q35_LM_HEAD_NF4` | bool | `0` | Quantize the primary Qwen3.5/3.8 `lm_head` to NF4 block64 (~644 MB vs ~1,288 MB Q8) for both target and draft steps. |
+| `AILA_Q35_GDN_ESIMD` | bool | `1` | Route Qwen3.5/3.8 1–4 token GatedDeltaNet decode/verify/rollback steps through Aurex single-pass GRF-resident ESIMD kernels (`gdn_decode_{1..4}step_esimd_bf16`). |
 | `AILA_PP_PROFILE` | bool | `0` | Emit per-stage PP timing diagnostics. |
 | `AILA_DP_DEVICES` | string | unset | Comma-separated GPU list for `AilaServer` Data Parallelism (e.g. `0,1` or `level_zero:0,level_zero:1`); CLI equivalent `--dp-devices`. |
 | `AILA_DP_PARALLEL_LOAD` | bool | `0` | Set to `1` to launch/load DP workers in parallel instead of sequentially. |

@@ -1205,7 +1205,7 @@ DFlash2StepResult DFlash2Runtime::StepQwen35(
         proposals.reserve(B - 1);
         for (int offset = 0; offset < B - 1; ++offset) {
             auto& prediction = mtp_->predict(state, token, offset);
-            dtarget.ForwardLmHead(dctx, prediction, draft_logits_dev_, 1);
+            dtarget.ForwardDraftLmHead(dctx, prediction, draft_logits_dev_, 1);
             if (banned) ::ops::mask_banned_logits_bf16(dctx, draft_logits_dev_, 1, V, *banned);
             token = ::ops::argmax(dctx, draft_logits_dev_, V);
             proposals.push_back(token);
@@ -1233,7 +1233,7 @@ DFlash2StepResult DFlash2Runtime::StepQwen35(
             AILA_LOG_INFO("[Q35 draft hidden] pos=%d sum=%.9g sumsq=%.9g", start_pos, sum, squares);
         }
         Tensor pred_hidden_view = Tensor::view(dctx, pred_hidden_ptr, {B - 1, H}, aila::DType::bf16);
-        dtarget.ForwardLmHead(dctx, pred_hidden_view, draft_logits_dev_, B - 1);
+        dtarget.ForwardDraftLmHead(dctx, pred_hidden_view, draft_logits_dev_, B - 1);
         t3 = Clock::now();
         draft_.SelectTokensFromLogits(dctx, pred_hidden_ptr, draft_logits_dev_.data_as<bf16>(),
                                       anchor_token, proposals,

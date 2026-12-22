@@ -5,6 +5,7 @@
 #include "memory/AllocationBudget.hpp"
 #include "memory/SessionMemory.hpp"
 #include "ops/GatedDeltaNetOps.hpp"
+#include <aurex/ops_hc_moe.hpp>
 #if defined(AILA_HAS_LEVEL_ZERO)
 #include <level_zero/ze_api.h>
 #endif
@@ -332,6 +333,10 @@ void Qwen35HybridBackend::ReleaseHostResources() noexcept {
     lm_head_q8_weight_ = Tensor{};
     lm_head_q8_scale_ = Tensor{};
     lm_head_q8_enabled_ = false;
+    lm_head_nf4_weight_ = Tensor{};
+    lm_head_nf4_absmax_ = Tensor{};
+    lm_head_nf4_enabled_ = false;
+    draft_lm_head_nf4_enabled_ = false;
 }
 
 void Qwen35HybridBackend::EmbedTokens(
@@ -378,8 +383,49 @@ void Qwen35HybridBackend::EmbedTokens(
                                             static_cast<size_t>(count) * row_bytes);
 }
 
+void Qwen35HybridBackend::ForwardNf4LmHead(
+    Context& ctx, Tensor& input, Tensor& output, int rows) {
+    const auto w_v = aurex::TensorView::make_2d(
+        lm_head_nf4_weight_.data(), cfg_.vocab_size, hidden_size_ / 2, aurex::DType::U8);
+    const auto s_v = aurex::TensorView::make_2d(
+        lm_head_nf4_absmax_.data(), cfg_.vocab_size, hidden_size_ / 64, aurex::DType::BF16);
+    const auto x_v = aurex::TensorView::make_2d(
+        input.data(), rows, hidden_size_, aurex::DType::BF16);
+    const auto y_v = aurex::TensorView::make_2d(
+        output.data(), rows, cfg_.vocab_size, aurex::DType::BF16);
+    if (rows <= 4 || rows == 8) {
+        aurex::gemv_nf4_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, 64, nullptr);
+    } else if (rows <= 16) {
+        for (int off = 0; off < rows; off += 4) {
+            const int chunk = std::min(4, rows - off);
+            const auto xc = aurex::TensorView::make_2d(
+                input.data_as<bf16>() + static_cast<size_t>(off) * hidden_size_,
+                chunk, hidden_size_, aurex::DType::BF16);
+            const auto yc = aurex::TensorView::make_2d(
+                output.data_as<bf16>() + static_cast<size_t>(off) * cfg_.vocab_size,
+                chunk, cfg_.vocab_size, aurex::DType::BF16);
+            aurex::gemv_nf4_bf16(ctx.aurex(), w_v, s_v, xc, yc, 64, nullptr);
+        }
+    } else {
+        aurex::gemm_nf4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, 64, nullptr);
+    }
+}
+
+void Qwen35HybridBackend::ForwardDraftLmHead(
+    Context& ctx, Tensor& input, Tensor& output, int rows) {
+    if (draft_lm_head_nf4_enabled_ || lm_head_nf4_enabled_) {
+        ForwardNf4LmHead(ctx, input, output, rows);
+        return;
+    }
+    ForwardLmHead(ctx, input, output, rows);
+}
+
 void Qwen35HybridBackend::ForwardLmHead(
     Context& ctx, Tensor& input, Tensor& output, int rows) {
+    if (lm_head_nf4_enabled_) {
+        ForwardNf4LmHead(ctx, input, output, rows);
+        return;
+    }
     if (lm_head_q8_enabled_) {
         const auto w_v = aurex::TensorView::make_2d(
             lm_head_q8_weight_.data(), cfg_.vocab_size, hidden_size_, aurex::DType::I8);
@@ -1843,22 +1889,69 @@ bool Qwen35HybridBackend::load(Context& ctx,
         (weights.has("lm_head.weight") && weights.get("lm_head.weight").dtype() == aila::DType::u8) ||
         (weights.has_host("lm_head.weight") && weights.host_view("lm_head.weight").dtype == DT_U8);
     if (has_standalone_lm_head && (!is_nf4_ || !lm_head_is_nf4)) {
+        bool want_nf4_head = false;
+        aila::env::read_flag_if_present("AILA_Q35_LM_HEAD_NF4", &want_nf4_head);
+        bool want_draft_nf4_head = is_pipeline_stage() && large_hybrid_model;
+        aila::env::read_flag_if_present("AILA_Q35_DRAFT_LM_HEAD_NF4", &want_draft_nf4_head);
+        const bool can_nf4_head = ((hidden_size_ & 255) == 0) && cfg_.vocab_size > 0;
         bool want_q8_head = large_hybrid_model;
         aila::env::read_flag_if_present("AILA_Q35_LM_HEAD_Q8", &want_q8_head);
         const bool can_q8_head =
             want_q8_head && ops::bf16_q8_head_supported(ctx, hidden_size_, cfg_.vocab_size);
         const HostTensorView lm_host =
             weights.has_host("lm_head.weight") ? weights.host_view("lm_head.weight") : HostTensorView{};
-        if (can_q8_head &&
-            ((lm_host.valid() && lm_host.dtype == DT_BF16 && lm_host.shape.size() == 2 &&
-              lm_host.shape[0] == cfg_.vocab_size && lm_host.shape[1] == hidden_size_) ||
-             (weights.has("lm_head.weight") &&
-              weights.get("lm_head.weight").dtype() == aila::DType::bf16 &&
-              weights.get("lm_head.weight").ndim() == 2 &&
-              weights.get("lm_head.weight").shape(0) == cfg_.vocab_size &&
-              weights.get("lm_head.weight").shape(1) == hidden_size_))) {
+        const bool lm_bf16_valid =
+            (lm_host.valid() && lm_host.dtype == DT_BF16 && lm_host.shape.size() == 2 &&
+             lm_host.shape[0] == cfg_.vocab_size && lm_host.shape[1] == hidden_size_) ||
+            (weights.has("lm_head.weight") &&
+             weights.get("lm_head.weight").dtype() == aila::DType::bf16 &&
+             weights.get("lm_head.weight").ndim() == 2 &&
+             weights.get("lm_head.weight").shape(0) == cfg_.vocab_size &&
+             weights.get("lm_head.weight").shape(1) == hidden_size_);
+        if (want_nf4_head && can_nf4_head && lm_bf16_valid) {
+            lm_head_nf4_weight_ = Tensor::allocate(ctx, {cfg_.vocab_size, hidden_size_ / 2}, aila::DType::u8);
+            lm_head_nf4_absmax_ = Tensor::allocate(ctx, {cfg_.vocab_size, hidden_size_ / 64}, aila::DType::bf16);
+            if (!weights.has("lm_head.weight") && lm_host.valid()) {
+                constexpr int kChunkRows = 4096;
+                const int stage_rows = std::min(kChunkRows, cfg_.vocab_size);
+                Tensor stage_bf16 = Tensor::allocate(ctx, {stage_rows, hidden_size_}, aila::DType::bf16);
+                const size_t row_bytes = static_cast<size_t>(hidden_size_) * sizeof(bf16);
+                const int scales_per_row = hidden_size_ / 64;
+                for (int row0 = 0; row0 < cfg_.vocab_size; row0 += stage_rows) {
+                    const int rows = std::min(stage_rows, cfg_.vocab_size - row0);
+                    ctx.memcpy_h2d(stage_bf16.data(),
+                                   lm_host.ptr + static_cast<size_t>(row0) * row_bytes,
+                                   static_cast<size_t>(rows) * row_bytes);
+                    aurex::quantize_bf16_to_nf4_64(
+                        ctx.aurex(), stage_bf16.data_as<bf16>(),
+                        lm_head_nf4_weight_.data_as<uint8_t>() + static_cast<size_t>(row0) * static_cast<size_t>(hidden_size_ / 2),
+                        lm_head_nf4_absmax_.data_as<bf16>() + static_cast<size_t>(row0) * static_cast<size_t>(scales_per_row),
+                        aurex::DType::BF16, rows, hidden_size_);
+                    ctx.synchronize();
+                }
+            } else {
+                Tensor& raw_lm = weights.get("lm_head.weight");
+                aurex::quantize_bf16_to_nf4_64(
+                    ctx.aurex(), raw_lm.data_as<bf16>(),
+                    lm_head_nf4_weight_.data_as<uint8_t>(), lm_head_nf4_absmax_.data(),
+                    aurex::DType::BF16, cfg_.vocab_size, hidden_size_);
+                ctx.synchronize();
+                weights.erase("lm_head.weight");
+            }
+            lm_head_nf4_enabled_ = true;
+            draft_lm_head_nf4_enabled_ = true;
+            lm_head_loaded = true;
+            const double raw_mb = static_cast<double>(size_t(cfg_.vocab_size) * size_t(hidden_size_) * sizeof(bf16)) / (1024.0 * 1024.0);
+            const double nf4_mb = static_cast<double>(lm_head_nf4_weight_.size_bytes() + lm_head_nf4_absmax_.size_bytes()) / (1024.0 * 1024.0);
+            AILA_LOG_INFO("[Qwen3.5] lm_head loaded (standalone NF4 block64: %.1f MB vs %.1f MB BF16)", nf4_mb, raw_mb);
+        } else if (can_q8_head && lm_bf16_valid) {
+            const bool build_draft_nf4 = want_draft_nf4_head && can_nf4_head;
             lm_head_q8_weight_ = Tensor::allocate(ctx, {cfg_.vocab_size, hidden_size_}, aila::DType::s8);
             lm_head_q8_scale_ = Tensor::allocate(ctx, {cfg_.vocab_size, hidden_size_ / 64}, aila::DType::f32);
+            if (build_draft_nf4) {
+                lm_head_nf4_weight_ = Tensor::allocate(ctx, {cfg_.vocab_size, hidden_size_ / 2}, aila::DType::u8);
+                lm_head_nf4_absmax_ = Tensor::allocate(ctx, {cfg_.vocab_size, hidden_size_ / 64}, aila::DType::bf16);
+            }
             if (!weights.has("lm_head.weight") && lm_host.valid()) {
                 // Stream-quantize in 4096-row chunks (~40 MB staging) to avoid a 2.4 GB BF16 peak.
                 constexpr int kChunkRows = 4096;
@@ -1881,15 +1974,29 @@ bool Qwen35HybridBackend::load(Context& ctx,
                         lm_head_q8_scale_.data_as<float>() + static_cast<size_t>(row0) * static_cast<size_t>(scales_per_row),
                         {rows, scales_per_row}, aila::DType::f32);
                     ops::quantize_bf16_weights_q8_64(ctx, raw_slice, q8_slice, sc_slice);
+                    if (build_draft_nf4) {
+                        aurex::quantize_bf16_to_nf4_64(
+                            ctx.aurex(), stage_bf16.data_as<bf16>(),
+                            lm_head_nf4_weight_.data_as<uint8_t>() + static_cast<size_t>(row0) * static_cast<size_t>(hidden_size_ / 2),
+                            lm_head_nf4_absmax_.data_as<bf16>() + static_cast<size_t>(row0) * static_cast<size_t>(scales_per_row),
+                            aurex::DType::BF16, rows, hidden_size_);
+                    }
                     ctx.synchronize();
                 }
             } else {
                 Tensor& raw_lm = weights.get("lm_head.weight");
                 ops::quantize_bf16_weights_q8_64(ctx, raw_lm, lm_head_q8_weight_, lm_head_q8_scale_);
+                if (build_draft_nf4) {
+                    aurex::quantize_bf16_to_nf4_64(
+                        ctx.aurex(), raw_lm.data_as<bf16>(),
+                        lm_head_nf4_weight_.data_as<uint8_t>(), lm_head_nf4_absmax_.data(),
+                        aurex::DType::BF16, cfg_.vocab_size, hidden_size_);
+                }
                 ctx.synchronize();
                 weights.erase("lm_head.weight");
             }
             lm_head_q8_enabled_ = true;
+            draft_lm_head_nf4_enabled_ = build_draft_nf4;
 #ifdef AUREX_HAS_PAIRED_Q8_GEMV
             q8_paired_rows_ = (hidden_size_ & 255) == 0 && cfg_.vocab_size >= 512 &&
                               aila::env::read_flag("AILA_Q35_Q8_PAIRED_ROWS", true);
@@ -1897,8 +2004,11 @@ bool Qwen35HybridBackend::load(Context& ctx,
             lm_head_loaded = true;
             const double raw_mb = static_cast<double>(size_t(cfg_.vocab_size) * size_t(hidden_size_) * sizeof(bf16)) / (1024.0 * 1024.0);
             const double q8_mb = static_cast<double>(lm_head_q8_weight_.size_bytes() + lm_head_q8_scale_.size_bytes()) / (1024.0 * 1024.0);
-            AILA_LOG_INFO("[Qwen3.5] lm_head loaded (standalone Q8 block64: %.1f MB vs %.1f MB BF16, paired_rows=%d)",
-                          q8_mb, raw_mb, q8_paired_rows_ ? 1 : 0);
+            const double draft_nf4_mb = build_draft_nf4
+                ? static_cast<double>(lm_head_nf4_weight_.size_bytes() + lm_head_nf4_absmax_.size_bytes()) / (1024.0 * 1024.0)
+                : 0.0;
+            AILA_LOG_INFO("[Qwen3.5] lm_head loaded (standalone Q8 block64: %.1f MB vs %.1f MB BF16, paired_rows=%d, draft_nf4=%.1f MB)",
+                          q8_mb, raw_mb, q8_paired_rows_ ? 1 : 0, draft_nf4_mb);
         } else {
             // Keep raw [vocab, hidden] row-major layout directly (preprocessed=false) so Linear uses
             // Aurex gemv_bf16 / gemm_bf16_nt without allocating a duplicate 2.4 GB transpose copy.
@@ -4090,6 +4200,15 @@ void Qwen35HybridBackend::EnsureStageHiddenCapacity(Context& ctx, int count) {
     ensure_runtime_buffers(ctx, std::max(1, count));
 }
 
+void Qwen35HybridBackend::EnsureStagePrefillScores(Context& ctx, int seq_len, int total_len) {
+    if (seq_len > 1) {
+        ensure_prefill_scores(ctx, seq_len);
+        if (total_len > seq_len) {
+            ensure_incr_prefill_scores(ctx, seq_len, total_len);
+        }
+    }
+}
+
 Tensor& Qwen35HybridBackend::ForwardFollowerStage(
     Context& ctx, Session& session, int count, bool lastTokenOnly,
     const ForwardOptions& options) {
@@ -4115,8 +4234,10 @@ Tensor& Qwen35HybridBackend::ForwardPrefillPipelined(
     const int num_chunks = (count + micro_chunk - 1) / micro_chunk;
     const int base_start_pos = session.currentLength_;
     ensure_runtime_buffers(ctx, micro_chunk);
+    EnsureStagePrefillScores(ctx, micro_chunk, base_start_pos + count);
     for (size_t p = 0; p < pp_peers_.size(); ++p) {
         pp_peers_[p].backend->EnsureStageHiddenCapacity(*pp_peers_[p].ctx, micro_chunk);
+        pp_peers_[p].backend->EnsureStagePrefillScores(*pp_peers_[p].ctx, micro_chunk, base_start_pos + count);
     }
 
     pp_transport_->ResetAbort();
@@ -4356,7 +4477,7 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
     if (run_pp_relay && is_pipeline_head() && lastTokenOnly) {
         int micro_chunk = aila::env::read_int_raw("AILA_PP_PREFILL_MICRO_CHUNK", -1);
         if (micro_chunk < 0) {
-            micro_chunk = (hidden_size_ >= 4096) ? 256 : 512;
+            micro_chunk = 512;
         }
         if (micro_chunk > 0 && seq_len > micro_chunk) {
             return ForwardPrefillPipelined(ctx, session, token_ids_device, seq_len, options, micro_chunk);

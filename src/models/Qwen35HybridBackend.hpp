@@ -383,6 +383,9 @@ private:
     void EmbedTokens(Context& ctx, const int* token_ids_device, int count, Tensor& dst,
                      const int* host_token_ids = nullptr);
     void ForwardLmHead(Context& ctx, Tensor& input, Tensor& output, int rows);
+    void ForwardDraftLmHead(Context& ctx, Tensor& input, Tensor& output, int rows);
+    void ForwardNf4LmHead(Context& ctx, Tensor& input, Tensor& output, int rows);
+    void EnsureStagePrefillScores(Context& ctx, int seq_len, int total_len);
     void PrefetchFullKvSlot(const LayerCache& cache, int slot_idx, int capacity, int length);
     void WritebackFullKvSlot(const LayerCache& cache, int slot_idx, int capacity, int start_pos, int count);
     void WaitKvWritebacks();
@@ -446,9 +449,13 @@ private:
     Tensor* final_norm_weight_ = nullptr;
     Linear lm_head_;
     bool lm_head_q8_enabled_ = false;
+    bool lm_head_nf4_enabled_ = false;
+    bool draft_lm_head_nf4_enabled_ = false;
     bool q8_paired_rows_ = false;
     Tensor lm_head_q8_weight_;
     Tensor lm_head_q8_scale_;
+    Tensor lm_head_nf4_weight_;
+    Tensor lm_head_nf4_absmax_;
     Tensor batchLogits_, batchLogitsView_;
 
     struct KvStageSlot {
